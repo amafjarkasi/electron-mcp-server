@@ -5,7 +5,7 @@
       "name": "Check Recent Errors & Warnings",
       "tool": "get_console_messages",
       "args": {
-        "limit": 50
+        "tail": 50
       }
     },
     {
@@ -17,8 +17,7 @@
       "name": "Assemble Repro Bundle Artifact",
       "tool": "repro_bundle",
       "args": {
-        "title": "Automated Repro Package",
-        "description": "Captured automatically by MCP workflow.",
+        "notes": "Automated Repro Package — captured automatically by MCP workflow.",
         "outputPath": "./artifacts/issue-repro.zip"
       }
     }

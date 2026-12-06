@@ -1,5 +1,5 @@
 import { ResourceTemplate, type McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { z } from "zod";
+import { listRegisteredTools } from "../tool-helpers.js";
 import { SERVER_VERSION, startedAt } from "../server-info.js";
 import { log } from "../log.js";
 import { getArtifact, listArtifacts, readArtifactContent } from "../artifacts.js";
@@ -9,6 +9,8 @@ import {
 	getProcess,
 	isConsoleLiveLoggingEnabled,
 	listProcesses,
+	redactSecretsDeep,
+	redactSecretsString,
 	updateCDPTargets,
 } from "../process-manager.js";
 
@@ -38,7 +40,7 @@ export function registerResources(server: McpServer) {
 							consoleLiveLogging: isConsoleLiveLoggingEnabled(),
 							capabilities: {
 								tools:
-									"see tools/list (88 tools: lifecycle, inspect, hover, scroll, drag, select, permissions, clipboard, downloads, network emulation, pdf, vision/snapshot, a11y act, network stub, profiling, coverage, emulate, screencast, IPC, audits…)",
+									`see tools/list (${listRegisteredTools(server).length} tools: lifecycle, inspect, input, vision/snapshot, a11y, network, profiling, coverage, IPC, mocks, security, composite workflows, run_script…)`,
 								prompts: [
 									"debug_blank_window",
 									"find_renderer_exception",
@@ -149,7 +151,7 @@ export function registerResources(server: McpServer) {
 					{
 						uri: uri.href,
 						mimeType: "application/json",
-						text: JSON.stringify(debugInfo, null, 2),
+						text: JSON.stringify(redactSecretsDeep(debugInfo, getProcess(processId)?.redactedSecrets), null, 2),
 					},
 				],
 			};
@@ -183,7 +185,7 @@ export function registerResources(server: McpServer) {
 					{
 						uri: uri.href,
 						mimeType: "text/plain",
-						text: proc.logs.join(""),
+						text: redactSecretsString(proc.logs.join(""), proc.redactedSecrets),
 					},
 				],
 			};
@@ -216,7 +218,7 @@ export function registerResources(server: McpServer) {
 					{
 						uri: uri.href,
 						mimeType: "application/json",
-						text: JSON.stringify(proc.consoleMessages, null, 2),
+						text: JSON.stringify(redactSecretsDeep(proc.consoleMessages, proc.redactedSecrets), null, 2),
 					},
 				],
 			};

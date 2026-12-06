@@ -8,7 +8,7 @@
 *Give Cursor, Claude & autonomous agents eyes, hands, and deep runtime inspection inside Electron desktop applications.*
 
 <p align="center">
-  <img alt="version" src="https://img.shields.io/badge/version-1.15.2-0F766E?style=flat-square" />
+  <img alt="version" src="https://img.shields.io/badge/version-1.15.3-0F766E?style=flat-square" />
   <img alt="111 tools" src="https://img.shields.io/badge/111_tools-0F766E?style=flat-square" />
   <img alt="9 resources" src="https://img.shields.io/badge/9_resources-115E59?style=flat-square" />
   <img alt="6 prompts" src="https://img.shields.io/badge/6_prompts-134E4A?style=flat-square" />
@@ -349,13 +349,13 @@ Execute complex, multi-action automations server-side in a single MCP roundtrip 
 {
   "name": "run_script",
   "arguments": {
-    "vars": {
+    "variables": {
       "targetWorkspace": "workspace-alpha",
       "expectedItems": 3
     },
-    "steps": [
+    "script": [
       {
-        "id": "authenticate",
+        "name": "authenticate",
         "tool": "type_text",
         "args": {
           "selector": "input#token",
@@ -364,25 +364,25 @@ Execute complex, multi-action automations server-side in a single MCP roundtrip 
         "expect": { "status": "success" }
       },
       {
-        "id": "switch_workspace",
+        "name": "switch_workspace",
         "tool": "click",
         "args": { "selector": "button.workspace-switch" },
-        "retry": { "retries": 3, "delayMs": 250 }
+        "retry": { "maxAttempts": 3, "delayMs": 250 }
       },
       {
-        "id": "check_banner",
-        "tool": "eval_js",
+        "name": "check_banner",
+        "tool": "evaluate",
         "args": { "expression": "Boolean(document.querySelector('.promo-modal'))" }
       },
       {
-        "id": "dismiss_banner",
+        "name": "dismiss_banner",
         "if": "{{steps.check_banner.result.value}} == true",
         "tool": "click",
         "args": { "selector": ".promo-modal .close-btn" }
       },
       {
-        "id": "verify_workspace_state",
-        "tool": "eval_js",
+        "name": "verify_workspace_state",
+        "tool": "evaluate",
         "args": {
           "expression": "({ active: document.querySelector('#current-ws').textContent.trim(), count: document.querySelectorAll('.item').length })"
         },
@@ -592,6 +592,8 @@ Harden renderer-to-main IPC communication against malicious or malformed payload
 
 | Version | Release Highlights | Test Suite |
 | :--- | :--- | :--- |
+| **v1.15.3** | **Deep Audit & Architecture Hardening**: Safe zero-dependency expression evaluator in `run_script`, 1:1 Set-of-Marks/AXTree ref alignment, streaming heap snapshots, modular `src/security/` layer, explicit typed tool registry, navigation-resilient `wait_for`/`navigate`, optional `ELECTRON_MCP_IDLE_TIMEOUT_MS` reaper, and 25+ bug & security fixes across CDP, fuses, forms, IPC fuzzing, and secret redaction. **111 tools**. | 163 unit · 111 smoke |
+| **v1.15.2** | **Sandboxing & Cross-Platform Hardening**: Enforced `validateOutputPath` on `set_file_input`, `load_storage_state`, and `run_script` recipe reads; prototype pollution defense in `getByPath`; Windows `file://` source-map resolution; 20 workflows guide + complete 111-tool catalog. **111 tools**. | 147 unit · 111 smoke |
 | **v1.15.1** | **Security & Client Startup Fixes**: Path validation for `run_script` / `save_storage_state` (`validateOutputPath`, prevents CWE-22 arbitrary file write), and removal of broken `postinstall` script fixing `npx` / Copilot / Cursor handshake exit code 1. **111 tools**. | 142 unit · 111 smoke |
 | **v1.15.0** | **Composite Superpowers & Resilience Workflows**: One-Shot Bug Repro Bundle (`repro_bundle`), Smart Accessible & Secret Form Solver (`fill_form`), Network Chaos Resilience Scorecard (`offline_resilience_check`), Responsive Theme Sweep (`responsive_theme_matrix`), IPC Security Fuzzer (`ipc_fuzz_and_verify`). Pure Node zero-dependency PKZip generator. **111 tools**. | 140 unit · 111 smoke |
 | **v1.14.0** | **Ref Locators & Set-of-Marks** (`ref: "e1"`, `markElements: true`), **Native Electron API Mocking** (`mock_electron_api`, `get_mock_calls`, `restore_electron_mocks`), **Native Application Menu Driver** (`get_application_menu`, `click_menu_item`, `trigger_shortcut`), **Process Health Watchdog** (`get_process_health`), **Storage State Save & Load** (`save_storage_state`, `load_storage_state`). **106 tools**. | 135 unit · 106 smoke |
@@ -630,7 +632,7 @@ Explore production-ready examples and full tool references in the [`examples/`](
 ## 📜 Development & Verification
 
 ```bash
-npm test            # Run build, 140 unit tests, and full 111-tool smoke suite
+npm test            # Run build, 163 unit tests, and full 111-tool smoke suite
 npm run doctor      # Verify environment health and port binding
 npm run sync:readme # Automatically synchronize badge counts with registered tools
 ```

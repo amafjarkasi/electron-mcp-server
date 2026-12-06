@@ -2168,6 +2168,347 @@ test("setFileInput rejects sensitive file input paths via validateOutputPath", a
 
 test("resolveSourceMapping handles file:// URLs cleanly without throwing", async () => {
   const { resolveSourceMapping } = await import("../build/power-tools.js");
-  const res = resolveSourceMapping("console.log(1)", 0, 0, "file:///C:/project/app.js");
+  const res = resolveSourceMapping("console.log(1)", "file:///C:/project/app.js", 0, 0);
   assert.equal(res, undefined);
+});
+
+test("parseElectronFuses decodes @electron/fuses v1 wire format accurately", async () => {
+  const { parseElectronFuses } = await import("../build/power-tools.js");
+  // sentinel (24B) + wireVersion (1) + wireLength (6) + fuses ('0','1','0','0','1','r')
+  const sentinel = Buffer.from("dL7pKGdnNz796PbbjQW5vHjj");
+  const header = Buffer.from([1, 6]);
+  const fuseBytes = Buffer.from("01001r", "ascii");
+  const buf = Buffer.concat([Buffer.from("prefix-bytes"), sentinel, header, fuseBytes, Buffer.from("suffix")]);
+  const parsed = parseElectronFuses(buf);
+  assert.ok(parsed);
+  assert.equal(parsed.status, "fused");
+  assert.equal(parsed.wireVersion, 1);
+  assert.equal(parsed.wireLength, 6);
+  assert.equal(parsed.runAsNode, false);
+  assert.equal(parsed.enableCookieEncryption, true);
+  assert.equal(parsed.nodeOptions, false);
+  assert.equal(parsed.nodeCliInspect, false);
+  assert.equal(parsed.embeddedAsarIntegrityValidation, true);
+  assert.equal(parsed.onlyLoadAppFromAsar, "unfused");
+  assert.equal(parseElectronFuses(Buffer.from("no-sentinel-here")), undefined);
+});
+
+test("parseElectronAccelerator maps platform modifiers and special keys", async () => {
+  const { parseElectronAccelerator } = await import("../build/desktop-tools.js");
+  const mac = parseElectronAccelerator("CommandOrControl+Shift+P", "darwin");
+  assert.deepEqual(mac, { keyCode: "P", modifiers: ["meta", "shift"] });
+  const win = parseElectronAccelerator("CommandOrControl+Shift+P", "win32");
+  assert.deepEqual(win, { keyCode: "P", modifiers: ["control", "shift"] });
+  const esc = parseElectronAccelerator("Alt+Esc", "linux");
+  assert.deepEqual(esc, { keyCode: "Escape", modifiers: ["alt"] });
+  const space = parseElectronAccelerator("Ctrl+Space", "linux");
+  assert.deepEqual(space, { keyCode: "Space", modifiers: ["control"] });
+});
+
+test("runScriptEngine supports expect.status === 'error' and validates Zod inputSchema", async () => {
+  const { z } = await import("zod");
+  let invoked = false;
+  const mockServer = {
+    _registeredTools: {
+      failing_tool: {
+        callback: async () => ({
+          isError: true,
+          content: [{ type: "text", text: "Expected boom" }],
+        }),
+      },
+      strict_tool: {
+        inputSchema: z.object({ count: z.number().int().min(1) }),
+        callback: async (args) => {
+          invoked = true;
+          return { content: [{ type: "text", text: JSON.stringify(args) }] };
+        },
+      },
+    },
+  };
+
+  // expect: { status: "error" } should pass when tool returns isError: true
+  const errReport = await runScriptEngine(mockServer, {
+    script: [
+      {
+        name: "Expect failure",
+        tool: "failing_tool",
+        expect: { status: "error", contains: "Expected boom" },
+      },
+    ],
+  });
+  assert.equal(errReport.success, true);
+  assert.equal(errReport.passedSteps, 1);
+
+  // Invalid Zod args should fail validation without calling the callback
+  const valReport = await runScriptEngine(mockServer, {
+    script: [
+      {
+        name: "Bad args",
+        tool: "strict_tool",
+        args: { count: "not-a-number" },
+      },
+    ],
+  });
+  assert.equal(valReport.success, false);
+  assert.equal(invoked, false);
+  assert.match(valReport.timeline[0].error || "", /Invalid arguments/i);
+});
+
+test("validateExtraArgs blocks dangerous RCE and network flags", async () => {
+  const { validateExtraArgs } = await import("../build/process-manager.js");
+  assert.deepEqual(validateExtraArgs(["--disable-features=VizDisplayCompositor", "--lang=en-US"]), [
+    "--disable-features=VizDisplayCompositor",
+    "--lang=en-US",
+  ]);
+  for (const bad of [
+    "--gpu-launcher=calc.exe",
+    "--renderer-cmd-prefix=sh -c id",
+    "--utility-cmd-prefix=evil",
+    "--remote-debugging-address=0.0.0.0",
+    "--inspect=0.0.0.0:9229",
+    "--require=./evil.js",
+    "-r",
+  ]) {
+    assert.throws(() => validateExtraArgs([bad]), /blocked/i, `expected ${bad} to be blocked`);
+  }
+});
+
+test("getAllowedRoots ignores empty/trailing separators instead of allowlisting cwd", async () => {
+  const prev = process.env.ELECTRON_MCP_ALLOWED_ROOTS;
+  try {
+    process.env.ELECTRON_MCP_ALLOWED_ROOTS = isWin ? "C:\\tmp\\only-here;;" : "/tmp/only-here;;|";
+    const roots = getAllowedRoots();
+    assert.equal(roots.length, 1);
+    assert.notEqual(roots[0], resolveOutputPath(""));
+  } finally {
+    if (prev === undefined) delete process.env.ELECTRON_MCP_ALLOWED_ROOTS;
+    else process.env.ELECTRON_MCP_ALLOWED_ROOTS = prev;
+  }
+});
+
+test("validateOutputPath blocks Windows extended-length \\\\?\\ paths into System32", () => {
+  if (!isWin) return;
+  assert.throws(
+    () => validateOutputPath("\\\\?\\C:\\Windows\\System32\\evil.png"),
+    /sensitive location/i
+  );
+});
+
+test("safeEvalExpression blocks host JS execution and prototype escapes", async () => {
+  const { safeEvalExpression } = await import("../build/script-runner.js");
+  assert.equal(safeEvalExpression("vars.count > 3 && vars.msg.includes('ok')", { vars: { count: 5, msg: "all ok" } }), true);
+  assert.equal(safeEvalExpression("vars.__proto__", { vars: {} }), undefined);
+  assert.throws(() => safeEvalExpression("process.exit(1)", {}), /not allowed/i);
+  assert.throws(() => safeEvalExpression("vars.constructor('return process')()", { vars: {} }), /not allowed/i);
+  assert.equal(
+    evaluateCondition("{{vars.evil}}", { vars: { evil: "process.exit(1)" }, steps: [] }),
+    false
+  );
+});
+
+test("runScriptEngine redacts {{secret:...}} from timeline args, vars, and JSON export", async () => {
+  process.env.TEST_REDACT_SECRET_V2 = "super-secret-token-999";
+  try {
+    const mockServer = {
+      _registeredTools: {
+        echo_tool: {
+          callback: async (args) => ({
+            content: [{ type: "text", text: JSON.stringify({ echoed: args.token }) }],
+          }),
+        },
+      },
+    };
+    const report = await runScriptEngine(mockServer, {
+      script: [
+        {
+          name: "Send secret",
+          tool: "echo_tool",
+          args: { token: "{{secret:TEST_REDACT_SECRET_V2}}" },
+          assign: "resp",
+        },
+      ],
+      exportAs: "json",
+    });
+    assert.equal(report.success, true);
+    const serialized = JSON.stringify(report);
+    assert.equal(serialized.includes("super-secret-token-999"), false);
+    assert.ok(serialized.includes("[REDACTED]"));
+  } finally {
+    delete process.env.TEST_REDACT_SECRET_V2;
+  }
+});
+
+test("redactSecretsString sorts longest-first and redactSecretsDeep handles cycles and Dates", async () => {
+  const { redactSecretsString, redactSecretsDeep } = await import("../build/process-manager.js");
+  const secrets = new Set(["tok", "tok_super_long_secret"]);
+  assert.equal(redactSecretsString("val=tok_super_long_secret", secrets), "val=[REDACTED]");
+
+  const now = new Date("2026-01-01T00:00:00.000Z");
+  const cyclic = { when: now, text: "tok_super_long_secret" };
+  cyclic.self = cyclic;
+  const cleaned = redactSecretsDeep(cyclic, secrets);
+  assert.equal(cleaned.text, "[REDACTED]");
+  assert.ok(cleaned.when instanceof Date);
+  assert.equal(cleaned.when.toISOString(), now.toISOString());
+  assert.equal(cleaned.self, "[Circular]");
+});
+
+test("generatePlaywrightCode sanitizes comment newlines and escapes evaluate_main", () => {
+  const code = generatePlaywrightCode([
+    {
+      name: "Step 1\nprocess.exit(1);//",
+      tool: "evaluate_main",
+      args: { expression: "}); process.exit(1); ({" },
+    },
+  ]);
+  assert.equal(code.includes("\nprocess.exit(1);"), false);
+  assert.ok(code.includes('(0, eval)(expr)'));
+});
+
+test("interpolateVariables supports named step references (steps.name and steps[name])", () => {
+  const ctx = {
+    vars: {},
+    steps: [
+      { index: 0, name: "check_banner", tool: "evaluate", args: {}, status: "passed", durationMs: 5, result: { value: true } },
+    ],
+    env: {},
+  };
+  assert.equal(interpolateVariables("{{steps.check_banner.result.value}}", ctx), true);
+  assert.equal(interpolateVariables("{{steps[check_banner].result.value}}", ctx), true);
+  assert.equal(interpolateVariables("{{steps[0].result.value}}", ctx), true);
+  assert.equal(evaluateCondition("{{steps.check_banner.result.value}} == true", ctx), true);
+});
+
+test("readArtifactContent enforces size cap and registerArtifact handles uppercase .JPG", async () => {
+  const { registerArtifact, readArtifactContent } = await import("../build/artifacts.js");
+  const tmpFile = path.join(os.tmpdir(), `test-art-${Date.now()}.JPG`);
+  fs.writeFileSync(tmpFile, Buffer.alloc(1024, 0x41));
+  try {
+    const entry = registerArtifact("proc-art-test", "screenshot", tmpFile);
+    assert.equal(entry.mimeType, "image/jpeg");
+    await assert.rejects(
+      async () => readArtifactContent(entry, 512),
+      /exceeds maximum readable size/i
+    );
+    const ok = await readArtifactContent(entry, 2048);
+    assert.equal(ok.mimeType, "image/jpeg");
+    assert.ok(ok.blob);
+  } finally {
+    if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+  }
+});
+
+test("explicit tool registry tracks all 111 tools and validates examples/recipes/*.json against live Zod schemas", async () => {
+  const { McpServer } = await import("@modelcontextprotocol/sdk/server/mcp.js");
+  const { registerConnectTools } = await import("../build/tools/connect.js");
+  const { registerPageTools } = await import("../build/tools/page.js");
+  const { registerNetworkTools } = await import("../build/tools/network.js");
+  const { registerProfileTools } = await import("../build/tools/profile.js");
+  const { registerMainTools } = await import("../build/tools/main.js");
+  const { registerScriptTools } = await import("../build/tools/script.js");
+  const { getRegisteredTool, listRegisteredTools } = await import("../build/tool-helpers.js");
+
+  const server = new McpServer({ name: "recipe-validator", version: "1.0.0" });
+  registerConnectTools(server, { notifyResourceListChanged: async () => {} });
+  registerPageTools(server);
+  registerNetworkTools(server);
+  registerProfileTools(server);
+  registerMainTools(server);
+  registerScriptTools(server);
+
+  const allTools = listRegisteredTools(server);
+  assert.equal(allTools.length, 111, `expected 111 tools in explicit registry, got ${allTools.length}`);
+
+  const recipesDir = path.resolve("examples/recipes");
+  const files = fs.readdirSync(recipesDir).filter((f) => f.endsWith(".json"));
+  assert.ok(files.length >= 3, "expected at least 3 recipe JSON files");
+
+  for (const file of files) {
+    const recipe = JSON.parse(fs.readFileSync(path.join(recipesDir, file), "utf8"));
+    assert.ok(Array.isArray(recipe.steps) && recipe.steps.length > 0, `${file} must have steps`);
+    for (const step of recipe.steps) {
+      const tool = getRegisteredTool(server, step.tool);
+      assert.ok(tool, `${file}: unknown tool "${step.tool}"`);
+      if (tool.inputSchema) {
+        const res = tool.inputSchema.strict().safeParse(step.args || {});
+        assert.equal(
+          res.success,
+          true,
+          `${file} step "${step.name || step.tool}" failed schema validation: ${res.success ? "" : res.error.message}`
+        );
+      }
+    }
+  }
+});
+
+test("isTransientNavigationError detects navigation context destruction errors", async () => {
+  const { isTransientNavigationError } = await import("../build/process-manager.js");
+  assert.equal(isTransientNavigationError(new Error("Execution context was destroyed.")), true);
+  assert.equal(isTransientNavigationError(new Error("Cannot find context with specified id")), true);
+  assert.equal(isTransientNavigationError(new Error("SyntaxError: unexpected token")), false);
+});
+
+test("reapIdleProcesses reaps stale owned running apps but spares active and attached sessions", async () => {
+  const { createProcessRecord, getAllProcesses, reapIdleProcesses } = await import("../build/process-manager.js");
+  const now = Date.now();
+  const staleOwned = createProcessRecord({
+    id: "reap-stale-owned",
+    attached: false,
+    name: "stale-owned",
+    status: "running",
+    startTime: new Date(now - 60_000),
+    appPath: "/tmp/a",
+  });
+  staleOwned.lastActivityAt = now - 60_000;
+
+  const activeOwned = createProcessRecord({
+    id: "reap-active-owned",
+    attached: false,
+    name: "active-owned",
+    status: "running",
+    startTime: new Date(now - 60_000),
+    appPath: "/tmp/b",
+  });
+  activeOwned.lastActivityAt = now - 1_000;
+
+  const staleAttached = createProcessRecord({
+    id: "reap-stale-attached",
+    attached: true,
+    name: "stale-attached",
+    status: "running",
+    startTime: new Date(now - 60_000),
+    appPath: "/tmp/c",
+  });
+  staleAttached.lastActivityAt = now - 60_000;
+
+  const map = getAllProcesses();
+  map.set(staleOwned.id, staleOwned);
+  map.set(activeOwned.id, activeOwned);
+  map.set(staleAttached.id, staleAttached);
+  try {
+    const reaped = await reapIdleProcesses(30_000, now);
+    assert.deepEqual(reaped, ["reap-stale-owned"]);
+    assert.equal(map.has("reap-stale-owned"), false);
+    assert.equal(map.has("reap-active-owned"), true);
+    assert.equal(map.has("reap-stale-attached"), true);
+  } finally {
+    map.delete("reap-stale-owned");
+    map.delete("reap-active-owned");
+    map.delete("reap-stale-attached");
+  }
+});
+
+test("runScriptEngine enforces per-step timeoutMs", async () => {
+  const mockServer = {
+    _registeredTools: {
+      slow_tool: {
+        callback: () => new Promise((r) => setTimeout(() => r({ content: [{ type: "text", text: "done" }] }), 500)),
+      },
+    },
+  };
+  const report = await runScriptEngine(mockServer, {
+    script: [{ name: "Slow step", tool: "slow_tool", timeoutMs: 50 }],
+  });
+  assert.equal(report.success, false);
+  assert.match(report.timeline[0].error || "", /timed out/i);
 });

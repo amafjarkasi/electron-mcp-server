@@ -1,5 +1,34 @@
 # Changelog
 
+## 1.15.3
+
+### Deep Audit: Critical Bug Fixes, Security Hardening, Architecture & Enhancements
+- **Critical Bug Fixes**:
+  - Fixed `wait_for({ hidden })` `ReferenceError` on unquoted `none`/`hidden` and string `opacity` comparison (`src/process-manager.ts`).
+  - Fixed `ipc_fuzz_and_verify` targeting the renderer page instead of the main process (`pickMainTarget`), wired `iterations`/`timeoutMs`, and added `process.getBuiltinModule('module')` + `_linkedBinding('electron_browser_ipc')` fallbacks in `LOAD_ELECTRON`.
+  - Fixed `perf_snapshot` passing `targetId` as `filePath` to `stopCoverage`, prevented `Profiler.disable` races between concurrent CPU profile and coverage stops, added `DOM.enable` before `CSS.enable`, and wrapped snapshot lifecycle in `try/finally`.
+  - Fixed `fill_form` ref clicks (using real `Input.dispatchMouseEvent` instead of clicking `body`), implemented `type: "file"` via `setFileInput`, fixed `<select>` refs, checkbox desired-state checks, text ref clearing, and accurate `submitted` reporting.
+  - Aligned `injectSetOfMarks` (`vision({ markElements: true })`) 1:1 with `axRefMap` refs via `DOM.getBoxModel` and cleared stale refs between snapshots.
+  - Fixed `@electron/fuses` v1 binary parsing (correct `idx + 26` offset and `'0'`/`'1'` byte values) and switched to async 1 MB chunked binary scanning.
+  - Implemented real Electron accelerator parsing and `webContents.sendInputEvent` key dispatch in `trigger_shortcut`.
+  - Fixed `resolve_stack` to preserve active breakpoints in `Debugger.disable`, wired `resolveSourceMapping`, and enforced `validateOutputPath` on local `file://` reads.
+  - Fixed `run_script` `expect: { status: "error" }`, added Zod `inputSchema` validation, named step refs (`{{steps.name.result}}`), and per-step `timeoutMs`.
+  - Fixed network/console failure filters (`e.event === "failed"`, `m.level === "error" | "assert" | m.source === "exception"`).
+  - Fixed Windows/POSIX process-tree teardown in `stopElectronApp` (preventing false `process_crashed` events and child orphans) and added graceful shutdown handlers (`SIGINT`/`SIGTERM`/`transport.onclose`).
+- **Security & Sandboxing Hardening**:
+  - Replaced `new Function` in `run_script` (`evaluateCondition` / `evaluateExpectation`) with a zero-dependency recursive-descent `safeEvalExpression` parser blocking host JS execution and prototype escapes.
+  - Closed plaintext secret leaks across `run_script` timeline/vars/JSON export, MCP resources (`electron://process`, `electron://logs`, `electron://console`), `get_console_messages`, `triage`, `get_response_body`, `repro_bundle`, and live MCP logs; sorted redaction longest-first and made `redactSecretsDeep` cycle-safe and `Date`-preserving.
+  - Hardened path sandboxing against dangling symlinks (`lstatSync` + `readlinkSync`), trailing `;`/`|` allowlist separators, Windows `\\?\` extended paths, and macOS case-insensitivity/system roots.
+  - Scoped `--no-sandbox` auto-flag strictly to headless Linux and blocked dangerous Chromium/Node RCE & network flags in `start_app` `extraArgs`.
+  - Hardened `mock_electron_api` (`JSON.stringify`-escaped lazy compilation, 500-entry call cap) and `generatePlaywrightCode` (comment newline sanitization, escaped `evaluate_main`, regex escaping).
+- **Reliability, Architecture & Enhancements**:
+  - Extracted `src/security/paths.ts` and `src/security/secrets.ts`, added an explicit per-server typed tool registry (`src/tool-helpers.ts`), unified Electron binary resolution (`src/server-info.ts`), and streamed `takeHeapSnapshot` directly to disk.
+  - Added navigation-resilient auto-retry on transient `Execution context was destroyed` errors in `wait_for` and `navigatePage`.
+  - Added optional idle-timeout process reaper (`ELECTRON_MCP_IDLE_TIMEOUT_MS`).
+  - Enforced 10 MB `readArtifactContent` safety cap, fixed `waitNetworkIdle` ring-buffer wrap, `setVirtualClock` open-ended advance, `get_downloads` artifact registration, `repro_bundle` temp-file cleanup, and input double-scroll/double-drop/digit-code bugs.
+  - Exposed `markElements` on `vision`, `ref` on `scroll`, `captureScreenshots` on `responsive_theme_matrix`, made `get_logs` `processId` optional, and added a live strict Zod validator test for `examples/recipes/*.json`.
+- Quality: **163 passing unit tests**, 100% smoke test pass rate across all 111 tools, 9 resources, and 6 prompts.
+
 ## 1.15.2
 
 ### Security Hardening & Robustness

@@ -21,7 +21,8 @@
       "tool": "ipc_fuzz_and_verify",
       "args": {
         "channels": ["app:save-config", "user:update"],
-        "delayMs": 50
+        "iterations": 2,
+        "timeoutMs": 5000
       }
     },
     {

@@ -235,7 +235,7 @@ Total Tools: **111** · Categories: **11** · Resources: **9** · Prompts: **6**
 
 | Parameter | Type | Required | Description |
 |-----------|------|:--------:|-------------|
-| `processId` | `string` | **Yes** | Process id returned by start_app or attach |
+| `processId` | `string` | No | Process id returned by start_app or attach. Omit if only one app is running. |
 | `tail` | `integer` | No | Optional number of trailing log chunks to return |
 
 **Example Invocation**:
@@ -244,7 +244,6 @@ Total Tools: **111** · Categories: **11** · Resources: **9** · Prompts: **6**
 {
   "name": "get_logs",
   "arguments": {
-    "processId": "example-processId",
     "tail": 1
   }
 }
@@ -630,6 +629,7 @@ Total Tools: **111** · Categories: **11** · Resources: **9** · Prompts: **6**
 |-----------|------|:--------:|-------------|
 | `processId` | `string` | No | Target process ID. Omit if only one app is running. |
 | `selector` | `string` | No | Element to scroll into view, or the wheel target |
+| `ref` | `string` | No | Accessibility element ref (e.g. 'e1') from snapshot |
 | `deltaX` | `number` | No | Horizontal wheel delta. Positive scrolls right. |
 | `deltaY` | `number` | No | Vertical wheel delta. Positive scrolls down. Default 400 when no selector. |
 | `targetId` | `string` | No | — |
@@ -641,6 +641,7 @@ Total Tools: **111** · Categories: **11** · Resources: **9** · Prompts: **6**
   "name": "scroll",
   "arguments": {
     "selector": "button#submit-btn",
+    "ref": "e12",
     "deltaX": 150,
     "deltaY": 150
   }
@@ -968,6 +969,7 @@ Total Tools: **111** · Categories: **11** · Resources: **9** · Prompts: **6**
 | `processId` | `string` | No | Target process ID. Omit if only one app is running. |
 | `targetId` | `string` | No | — |
 | `includeScreenshot` | `boolean` | No | Include base64 PNG (default true) |
+| `markElements` | `boolean` | No | Overlay Set-of-Marks accessibility ref badges (e1, e2, ...) on the screenshot |
 
 **Example Invocation**:
 
@@ -975,7 +977,8 @@ Total Tools: **111** · Categories: **11** · Resources: **9** · Prompts: **6**
 {
   "name": "vision",
   "arguments": {
-    "includeScreenshot": true
+    "includeScreenshot": true,
+    "markElements": true
   }
 }
 ```
@@ -2899,6 +2902,7 @@ Total Tools: **111** · Categories: **11** · Resources: **9** · Prompts: **6**
 | `themes` | `array` | No | Themes to test (default ['light', 'dark']) |
 | `viewports` | `array` | No | Viewport dimensions to test (default 800x600, 1280x800, 1920x1080) |
 | `checkOverflow` | `boolean` | No | Whether to detect elements overflowing viewport bounds (default true) |
+| `captureScreenshots` | `boolean` | No | Whether to capture screenshot artifacts for each permutation (default true) |
 | `targetId` | `string` | No | — |
 
 **Example Invocation**:
@@ -2921,7 +2925,8 @@ Total Tools: **111** · Categories: **11** · Resources: **9** · Prompts: **6**
         "height": 600
       }
     ],
-    "checkOverflow": true
+    "checkOverflow": true,
+    "captureScreenshots": true
   }
 }
 ```

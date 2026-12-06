@@ -84,8 +84,64 @@ export interface RegisterToolOptions<Args extends ZodRawShape = ZodRawShape> {
 	annotations?: ToolAnnotations;
 }
 
+export interface RegisteredToolRecord {
+	name: string;
+	description: string;
+	inputSchema?: z.ZodObject<ZodRawShape>;
+	annotations?: ToolAnnotations;
+	callback: (args: any, extra?: any) => Promise<any> | any;
+}
+
+const serverToolRegistries = new WeakMap<McpServer, Map<string, RegisteredToolRecord>>();
+
+function getRegistryForServer(server: McpServer): Map<string, RegisteredToolRecord> {
+	let map = serverToolRegistries.get(server);
+	if (!map) {
+		map = new Map();
+		serverToolRegistries.set(server, map);
+	}
+	return map;
+}
+
+export function getRegisteredTool(
+	server: McpServer | null | undefined,
+	name: string,
+): RegisteredToolRecord | undefined {
+	if (!server) return undefined;
+	const fromMap = serverToolRegistries.get(server)?.get(name);
+	if (fromMap) return fromMap;
+	// Fallback for unit-test mock servers that provide `_registeredTools`.
+	const mockTool = (server as any)._registeredTools?.[name];
+	if (mockTool && typeof mockTool.callback === "function") {
+		return {
+			name,
+			description: mockTool.description ?? "",
+			inputSchema: mockTool.inputSchema,
+			annotations: mockTool.annotations,
+			callback: mockTool.callback,
+		};
+	}
+	return undefined;
+}
+
+export function listRegisteredTools(server: McpServer): RegisteredToolRecord[] {
+	const map = serverToolRegistries.get(server);
+	if (map && map.size > 0) {
+		return Array.from(map.values());
+	}
+	const fallback = (server as any)._registeredTools ?? {};
+	return Object.entries(fallback).map(([name, tool]: [string, any]) => ({
+		name,
+		description: tool.description ?? "",
+		inputSchema: tool.inputSchema,
+		annotations: tool.annotations,
+		callback: tool.callback,
+	}));
+}
+
 /**
- * Registers an MCP tool on the server with annotations metadata attached.
+ * Registers an MCP tool on the server with annotations metadata attached,
+ * and records it in the explicit per-server registry.
  */
 export function registerTool<Args extends ZodRawShape>(
 	server: McpServer,
@@ -99,6 +155,16 @@ export function registerTool<Args extends ZodRawShape>(
 		server.tool(name, options.description, cb as any);
 	}
 
+	const inputSchema = options.params ? z.object(options.params) : undefined;
+	getRegistryForServer(server).set(name, {
+		name,
+		description: options.description,
+		inputSchema,
+		annotations: options.annotations,
+		callback: cb as any,
+	});
+
+	// Keep annotations mirrored on SDK internal entry if present (harmless no-op if SDK changes).
 	const registered = (server as any)._registeredTools?.[name];
 	if (registered && options.annotations) {
 		registered.annotations = options.annotations;

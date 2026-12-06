@@ -16,8 +16,8 @@
           "Email Address": "admin@desktop.local",
           "Password": "{{secret:APP_TEST_PASSWORD}}"
         },
-        "submitSelector": "button#login-submit",
-        "waitForNetworkIdle": true
+        "submit": "button#login-submit",
+        "waitIdle": true
       }
     },
     {

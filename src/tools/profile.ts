@@ -625,46 +625,59 @@ export function registerProfileTools(server: McpServer) {
 		},
 		withProcess(async (proc, { durationMs, reload: shouldReload, targetId }) => {
 			const dur = Math.max(100, Math.min(durationMs ?? 1000, 30000));
-			await Promise.all([
-				startTracing(proc, { targetId }),
-				startCpuProfile(proc, targetId),
-				startCoverage(proc, { css: true, targetId }),
-			]);
+			let tracingStarted = false;
+			let cpuStarted = false;
+			let covStarted = false;
+			try {
+				const startResults = await Promise.allSettled([
+					startTracing(proc, { targetId }).then(() => { tracingStarted = true; }),
+					startCpuProfile(proc, targetId).then(() => { cpuStarted = true; }),
+					startCoverage(proc, { css: true, targetId }).then(() => { covStarted = true; }),
+				]);
+				const firstErr = startResults.find((r) => r.status === "rejected");
+				if (firstErr && firstErr.status === "rejected") {
+					throw firstErr.reason;
+				}
 
-			if (shouldReload) {
-				const target = pickPageTarget(proc, targetId);
-				await executeCDPCommand(proc, target.id, "Page.reload", {});
+				if (shouldReload) {
+					const target = pickPageTarget(proc, targetId);
+					await executeCDPCommand(proc, target.id, "Page.reload", {});
+				}
+				await new Promise((r) => setTimeout(r, dur));
+
+				const [traceRes, cpuRes, covRes, auditRes, metricsRes] = await Promise.all([
+					stopTracing(proc).then((r) => { tracingStarted = false; return r; }).catch((e) => ({ error: String(e) })),
+					stopCpuProfile(proc, undefined).then((r) => { cpuStarted = false; return r; }).catch((e) => ({ error: String(e) })),
+					stopCoverage(proc, undefined).then((r) => { covStarted = false; return r; }).catch((e) => ({ error: String(e) })),
+					runPerfAudit(proc, { targetId, includeAudits: true, includeNavTiming: true }).catch((e) => ({ error: String(e) })),
+					getPerformanceMetrics(proc, targetId).catch((e) => ({ error: String(e) })),
+				]);
+
+				let traceArtifactUri: string | undefined;
+				let cpuArtifactUri: string | undefined;
+				if (traceRes && typeof traceRes === "object" && (traceRes as any).path) {
+					const art = registerArtifact(proc.id, "trace", (traceRes as any).path);
+					traceArtifactUri = `electron://artifact/${art.id}`;
+				}
+				if (cpuRes && typeof cpuRes === "object" && (cpuRes as any).path) {
+					const art = registerArtifact(proc.id, "cpuprofile", (cpuRes as any).path);
+					cpuArtifactUri = `electron://artifact/${art.id}`;
+				}
+
+				return {
+					processId: proc.id,
+					durationMs: dur,
+					trace: { ...(traceRes as any), ...(traceArtifactUri ? { artifactUri: traceArtifactUri } : {}) },
+					cpuProfile: { ...(cpuRes as any), ...(cpuArtifactUri ? { artifactUri: cpuArtifactUri } : {}) },
+					coverage: covRes,
+					perfAudit: auditRes,
+					metrics: (metricsRes as any)?.metrics ?? metricsRes,
+				};
+			} finally {
+				if (tracingStarted) await stopTracing(proc).catch(() => {});
+				if (cpuStarted) await stopCpuProfile(proc, undefined).catch(() => {});
+				if (covStarted) await stopCoverage(proc, undefined).catch(() => {});
 			}
-			await new Promise((r) => setTimeout(r, dur));
-
-			const [traceRes, cpuRes, covRes, auditRes, metricsRes] = await Promise.all([
-				stopTracing(proc).catch((e) => ({ error: String(e) })),
-				stopCpuProfile(proc, undefined).catch((e) => ({ error: String(e) })),
-				stopCoverage(proc, targetId).catch((e) => ({ error: String(e) })),
-				runPerfAudit(proc, { targetId, includeAudits: true, includeNavTiming: true }).catch((e) => ({ error: String(e) })),
-				getPerformanceMetrics(proc, targetId).catch((e) => ({ error: String(e) })),
-			]);
-
-			let traceArtifactUri: string | undefined;
-			let cpuArtifactUri: string | undefined;
-			if (traceRes && typeof traceRes === "object" && (traceRes as any).path) {
-				const art = registerArtifact(proc.id, "trace", (traceRes as any).path);
-				traceArtifactUri = `electron://artifact/${art.id}`;
-			}
-			if (cpuRes && typeof cpuRes === "object" && (cpuRes as any).path) {
-				const art = registerArtifact(proc.id, "cpuprofile", (cpuRes as any).path);
-				cpuArtifactUri = `electron://artifact/${art.id}`;
-			}
-
-			return {
-				processId: proc.id,
-				durationMs: dur,
-				trace: { ...(traceRes as any), ...(traceArtifactUri ? { artifactUri: traceArtifactUri } : {}) },
-				cpuProfile: { ...(cpuRes as any), ...(cpuArtifactUri ? { artifactUri: cpuArtifactUri } : {}) },
-				coverage: covRes,
-				perfAudit: auditRes,
-				metrics: (metricsRes as any)?.metrics ?? metricsRes,
-			};
 		}),
 	);
 

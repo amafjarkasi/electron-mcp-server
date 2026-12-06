@@ -63,7 +63,7 @@ export function registerNetworkTools(server: McpServer) {
 				}
 				if (failedOnly) {
 					entries = entries.filter(
-						(e) => Boolean((e as any).failed || (typeof e.status === "number" && e.status >= 400) || (e as any).errorText),
+						(e) => Boolean(e.event === "failed" || (typeof e.status === "number" && e.status >= 400) || e.errorText),
 					);
 				}
 				if (urlPattern) {
@@ -102,7 +102,11 @@ export function registerNetworkTools(server: McpServer) {
 		},
 		withProcess(async (proc, { requestId, targetId }) => {
 			const result = await getResponseBody(proc, requestId, targetId);
-			return { processId: proc.id, ...result };
+			const safeResult =
+				proc.redactedSecrets?.size && typeof result.body === "string" && !result.base64Encoded
+					? { ...result, body: redactSecretsString(result.body, proc.redactedSecrets) }
+					: result;
+			return { processId: proc.id, ...safeResult };
 		}),
 	);
 
@@ -327,8 +331,13 @@ export function registerNetworkTools(server: McpServer) {
 		},
 		withProcess(async (proc, { directory, url }) => {
 			const res = await getDownloads(proc, { directory, url });
-			if (typeof res.savePath === "string") {
-				registerArtifact(proc.id, "other", res.savePath);
+			if (Array.isArray(res.downloads)) {
+				for (const item of res.downloads as Array<Record<string, unknown>>) {
+					if (typeof item.savePath === "string" && item.savePath) {
+						const art = registerArtifact(proc.id, "other", item.savePath);
+						item.artifactUri = `electron://artifact/${art.id}`;
+					}
+				}
 			}
 			return res;
 		}),
@@ -371,7 +380,7 @@ export function registerNetworkTools(server: McpServer) {
 				await ensureMonitoring(proc);
 			}
 			let failures = proc.networkEntries.filter(
-				(e) => Boolean((e as any).failed || (typeof e.status === "number" && e.status >= 400) || (e as any).errorText),
+				(e) => Boolean(e.event === "failed" || (typeof e.status === "number" && e.status >= 400) || e.errorText),
 			);
 			if (urlPattern) {
 				const clean = urlPattern.toLowerCase();

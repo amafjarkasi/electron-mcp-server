@@ -9,6 +9,31 @@ import * as path from "path";
 import { promisify } from "util";
 import { processEvents } from "./events.js";
 import { log } from "./log.js";
+import {
+	assertAppPathAllowed,
+	getAllowedRoots,
+	isPathInside,
+	resolveOutputPath,
+	validateExtraArgs,
+	validateOutputPath,
+} from "./security/paths.js";
+import {
+	redactSecretsDeep,
+	redactSecretsString,
+	resolveSecretPlaceholders,
+} from "./security/secrets.js";
+
+export {
+	assertAppPathAllowed,
+	getAllowedRoots,
+	isPathInside,
+	resolveOutputPath,
+	validateExtraArgs,
+	validateOutputPath,
+	redactSecretsDeep,
+	redactSecretsString,
+	resolveSecretPlaceholders,
+};
 
 /** Default budget for a single CDP command / connect / target list fetch. */
 export const CDP_COMMAND_TIMEOUT_MS = 20_000;
@@ -112,6 +137,10 @@ export interface ElectronProcess {
 	targets?: CDPTarget[];
 	lastTargetUpdate?: Date;
 	axRefMap?: Map<string, number>;
+	/** Timestamp (ms) of last tool/CDP activity for optional idle-timeout reaping. */
+	lastActivityAt?: number;
+	/** Set while stopElectronApp is terminating this process so exit handler does not emit a false crash. */
+	stopping?: boolean;
 }
 
 /** Allocate an ephemeral TCP port on 127.0.0.1 that we can bind right now. */
@@ -214,164 +243,10 @@ export function classifyTargetRole(
  * blocklist / allowlist checks. Also needed on macOS where `/tmp` → `/private/tmp`
  * and `/etc` → `/private/etc`.
  */
-export function resolveOutputPath(filePath: string): string {
-	const resolved = path.resolve(String(filePath));
-	const missing: string[] = [];
-	let current = resolved;
-	while (!fs.existsSync(current)) {
-		missing.unshift(path.basename(current));
-		const parent = path.dirname(current);
-		if (parent === current) {
-			return resolved;
-		}
-		current = parent;
-	}
-	try {
-		return path.join(fs.realpathSync(current), ...missing);
-	} catch {
-		return resolved;
-	}
-}
+// Path sandboxing and extraArgs validation live in ./security/paths.ts
+// and are re-exported above for backward compatibility.
 
-export function getAllowedRoots(): string[] {
-	const raw = process.env.ELECTRON_MCP_ALLOWED_ROOTS?.trim();
-	if (!raw) return [];
-	return raw
-		.split(/[;|]/)
-		.map((p) => resolveOutputPath(p.trim()))
-		.filter(Boolean);
-}
-
-export function assertAppPathAllowed(appPath: string): string {
-	const resolved = resolveOutputPath(appPath);
-	const roots = getAllowedRoots();
-	if (!roots.length) {
-		return resolved;
-	}
-	const ok = roots.some((root) => isPathInside(root, resolved));
-	if (!ok) {
-		throw new Error(
-			`App path ${resolved} is outside ELECTRON_MCP_ALLOWED_ROOTS (${roots.join(", ")})`,
-		);
-	}
-	return resolved;
-}
-
-/**
- * System/sensitive locations that tool output (screenshots, traces) must never
- * be written to, even when no allowlist is configured. Paths are matched via
- * {@link isPathInside} (resolved prefix, case-insensitive on Windows).
- */
-const OUTPUT_BLOCKED_ROOTS: string[] = (() => {
-	const home = os.homedir();
-	// Credential / secret stores blocked on every platform.
-	const universal = [
-		path.join(home, ".ssh"),
-		path.join(home, ".gnupg"),
-		path.join(home, ".aws"),
-		path.join(home, ".kube"),
-		path.join(home, ".docker"),
-		path.join(home, ".config", "gcloud"),
-		path.join(home, ".azure"),
-	];
-	const posix = [
-		"/etc",
-		"/proc",
-		"/sys",
-		"/usr",
-		"/bin",
-		"/sbin",
-		"/boot",
-		"/dev",
-		"/root",
-		"/var/run",
-		"/var/lib",
-	];
-	const win32 = [
-		"C:\\Windows",
-		"C:\\Program Files",
-		"C:\\Program Files (x86)",
-		"C:\\ProgramData",
-		path.join(home, "AppData", "Roaming", "gnupg"),
-		path.join(home, "AppData", "Roaming", "gcloud"),
-	];
-	return process.platform === "win32"
-		? [...universal, ...win32]
-		: [...universal, ...posix];
-})();
-
-/**
- * True when `candidate` is exactly `root` or a path under it.
- * Uses path.relative so sibling-prefix attacks (`/tmp/out` vs `/tmp/out-evil`)
- * are rejected. Comparison is case-insensitive on Windows.
- */
-export function isPathInside(root: string, candidate: string): boolean {
-	// Canonicalize so macOS /tmp→/private/tmp and /etc→/private/etc match.
-	const resolvedRoot = resolveOutputPath(root);
-	const resolvedCandidate = resolveOutputPath(candidate);
-	const a =
-		process.platform === "win32"
-			? resolvedRoot.toLowerCase()
-			: resolvedRoot;
-	const b =
-		process.platform === "win32"
-			? resolvedCandidate.toLowerCase()
-			: resolvedCandidate;
-	if (a === b) return true;
-	const rel = path.relative(a, b);
-	return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
-}
-
-/**
- * Optional allowlist (ELECTRON_MCP_OUTPUT_ROOTS) for tool output paths. Uses
- * the same ';' / '|' separator and resolve semantics as
- * ELECTRON_MCP_ALLOWED_ROOTS. When set, output may only land inside a listed
- * root. When unset, anything outside OUTPUT_BLOCKED_ROOTS is allowed.
- */
-function getOutputRoots(): string[] {
-	const raw = process.env.ELECTRON_MCP_OUTPUT_ROOTS?.trim();
-	if (!raw) return [];
-	return raw
-		.split(/[;|]/)
-		.map((p) => resolveOutputPath(p.trim()))
-		.filter(Boolean);
-}
-
-/**
- * Validate a file path that a tool will write to (saveScreenshot, stopTracing).
- * Returns the resolved path if safe; throws if it targets a blocked system
- * location or (when ELECTRON_MCP_OUTPUT_ROOTS is set) falls outside the
- * configured output roots.
- */
-export function validateOutputPath(filePath: string): string {
-	if (filePath == null || String(filePath).trim() === "") {
-		throw new Error("Output path must be a non-empty string");
-	}
-	const resolved = resolveOutputPath(String(filePath));
-
-	const blocked = OUTPUT_BLOCKED_ROOTS.find((root) =>
-		isPathInside(root, resolved),
-	);
-	if (blocked) {
-		throw new Error(
-			`Refusing to write to sensitive location: ${resolved} (matches blocked root ${blocked})`,
-		);
-	}
-
-	const roots = getOutputRoots();
-	if (roots.length) {
-		const ok = roots.some((root) => isPathInside(root, resolved));
-		if (!ok) {
-			throw new Error(
-				`Output path ${resolved} is outside ELECTRON_MCP_OUTPUT_ROOTS (${roots.join(", ")})`,
-			);
-		}
-	}
-
-	return resolved;
-}
-
-function getElectronExecutablePath(): string {
+export function getElectronExecutablePath(): string {
 	if (process.env.ELECTRON_PATH && fs.existsSync(process.env.ELECTRON_PATH)) {
 		return process.env.ELECTRON_PATH;
 	}
@@ -421,18 +296,31 @@ function getElectronExecutablePath(): string {
 export async function waitForDebugPort(
 	port: number,
 	timeoutMs = 20000,
+	signal?: AbortSignal,
 ): Promise<void> {
 	const started = Date.now();
 	let lastError: unknown;
 
 	while (Date.now() - started < timeoutMs) {
+		if (signal?.aborted) {
+			throw new Error(`Aborted waiting for debug port ${port}`);
+		}
+		const remaining = Math.max(100, timeoutMs - (Date.now() - started));
 		try {
-			const response = await fetch(`http://127.0.0.1:${port}/json/version`);
+			const reqSignal = signal
+				? AbortSignal.any([signal, AbortSignal.timeout(Math.min(1500, remaining))])
+				: AbortSignal.timeout(Math.min(1500, remaining));
+			const response = await fetch(`http://127.0.0.1:${port}/json/version`, {
+				signal: reqSignal,
+			});
 			if (response.ok) {
 				return;
 			}
 			lastError = new Error(`HTTP ${response.status}`);
 		} catch (err) {
+			if (signal?.aborted) {
+				throw new Error(`Aborted waiting for debug port ${port}`);
+			}
 			lastError = err;
 		}
 		await new Promise((resolve) => setTimeout(resolve, 250));
@@ -550,58 +438,8 @@ export function pushCapped<T>(arr: T[], item: T, max: number): void {
 }
 
 
-export function resolveSecretPlaceholders(
-	text: string,
-	onSecretResolved?: (secret: string) => void,
-): { resolved: string; masked: string } {
-	if (!text || typeof text !== "string") {
-		return { resolved: text, masked: text };
-	}
-	let hasSecret = false;
-	const resolved = text.replace(/\{\{secret:([A-Za-z0-9_]+)\}\}/g, (_match, varName) => {
-		const val = process.env[varName];
-		if (val === undefined) {
-			throw new Error(`Secret environment variable "${varName}" is not defined in process.env`);
-		}
-		hasSecret = true;
-		if (val && onSecretResolved) {
-			onSecretResolved(val);
-		}
-		return val;
-	});
-	const masked = hasSecret
-		? text.replace(/\{\{secret:([A-Za-z0-9_]+)\}\}/g, "[REDACTED]")
-		: text;
-	return { resolved, masked };
-}
-
-export function redactSecretsString(text: string, secrets?: Set<string>): string {
-	if (!secrets || secrets.size === 0 || !text || typeof text !== "string") return text;
-	let out = text;
-	for (const secret of secrets) {
-		if (!secret) continue;
-		out = out.split(secret).join("[REDACTED]");
-	}
-	return out;
-}
-
-export function redactSecretsDeep<T>(value: T, secrets?: Set<string>): T {
-	if (!secrets || secrets.size === 0 || value == null) return value;
-	if (typeof value === "string") {
-		return redactSecretsString(value, secrets) as unknown as T;
-	}
-	if (Array.isArray(value)) {
-		return value.map((item) => redactSecretsDeep(item, secrets)) as unknown as T;
-	}
-	if (typeof value === "object") {
-		const res: any = {};
-		for (const [k, v] of Object.entries(value)) {
-			res[k] = redactSecretsDeep(v, secrets);
-		}
-		return res;
-	}
-	return value;
-}
+// Secret placeholder resolution & redaction live in ./security/secrets.ts
+// and are re-exported above for backward compatibility.
 
 export function createProcessRecord(
 	partial: Omit<
@@ -631,6 +469,7 @@ export function createProcessRecord(
 		inFlightMonitorTargets: new Set(),
 		redactedSecrets: new Set(),
 		axRefMap: new Map(),
+		lastActivityAt: Date.now(),
 	};
 }
 
@@ -697,6 +536,12 @@ function wireChildProcess(
 	});
 
 	child.on("exit", (code) => {
+		if (electronProcess.stopping) {
+			electronProcess.status = "stopped";
+			log.info(`[${electronProcess.id}] Process stopped (exit code ${code})`);
+			forgetProcess(electronProcess.id);
+			return;
+		}
 		electronProcess.status = code === 0 ? "stopped" : "crashed";
 		log.info(`[${electronProcess.id}] Process exited with code ${code}`);
 		processEvents.emitEvent({
@@ -718,6 +563,7 @@ export async function startElectronApp(
 	if (!fs.existsSync(resolvedAppPath)) {
 		throw new Error(`App path does not exist: ${resolvedAppPath}`);
 	}
+	const safeExtraArgs = validateExtraArgs(extraArgs);
 
 	const id = `electron-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`;
 	// Bind a real free port when the caller did not pin one (avoids random
@@ -728,7 +574,9 @@ export async function startElectronApp(
 	if (
 		process.env.ELECTRON_MCP_NO_SANDBOX === "1" ||
 		process.env.CI === "true" ||
-		!process.env.DISPLAY
+		(process.platform === "linux" &&
+			!process.env.DISPLAY &&
+			!process.env.WAYLAND_DISPLAY)
 	) {
 		autoArgs.push("--no-sandbox");
 	}
@@ -746,7 +594,7 @@ export async function startElectronApp(
 		"--enable-logging",
 		"--disable-gpu",
 		...autoArgs,
-		...extraArgs,
+		...safeExtraArgs,
 		resolvedAppPath,
 	];
 
@@ -785,9 +633,11 @@ export async function startElectronApp(
 
 	// Fail fast if Electron exits before the debug port opens (common when
 	// the binary failed to download under npm allowScripts).
+	const abortWait = new AbortController();
 	let onEarlyExit: ((code: number | null) => void) | undefined;
 	const earlyExit = new Promise<never>((_, reject) => {
 		onEarlyExit = (code: number | null) => {
+			abortWait.abort();
 			const tail = electronProcess.logs.slice(-20).join("");
 			reject(
 				new Error(
@@ -801,12 +651,12 @@ export async function startElectronApp(
 	});
 
 	try {
-		await Promise.race([waitForDebugPort(port), earlyExit]);
+		await Promise.race([waitForDebugPort(port, 20000, abortWait.signal), earlyExit]);
 		if (inspectPort) {
 			// Inspect comes up with the main process; don't fail start if it's slow —
 			// updateCDPTargets will retry merging node targets later.
 			try {
-				await Promise.race([waitForDebugPort(inspectPort, 5000), earlyExit]);
+				await Promise.race([waitForDebugPort(inspectPort, 5000, abortWait.signal), earlyExit]);
 			} catch (err) {
 				log.warn(
 					`[${id}] inspect port ${inspectPort} not ready yet:`,
@@ -905,17 +755,22 @@ async function killProcessTree(pid: number): Promise<void> {
 		}
 	}
 
-	try {
-		process.kill(pid, "SIGTERM");
-	} catch {
-		// already gone
-	}
+	const signalGroupOrPid = (sig: NodeJS.Signals) => {
+		try {
+			process.kill(-pid, sig);
+		} catch {
+			// not a process group leader or already gone
+		}
+		try {
+			process.kill(pid, sig);
+		} catch {
+			// already gone
+		}
+	};
+
+	signalGroupOrPid("SIGTERM");
 	await new Promise((r) => setTimeout(r, 400));
-	try {
-		process.kill(pid, "SIGKILL");
-	} catch {
-		// already gone
-	}
+	signalGroupOrPid("SIGKILL");
 }
 
 export async function stopElectronApp(id: string): Promise<boolean> {
@@ -925,6 +780,7 @@ export async function stopElectronApp(id: string): Promise<boolean> {
 		return true;
 	}
 
+	electronProcess.stopping = true;
 	runProcessCleanup(id);
 	await closeAllClients(electronProcess);
 
@@ -941,16 +797,27 @@ export async function stopElectronApp(id: string): Promise<boolean> {
 	}
 
 	if (electronProcess.status === "running" && electronProcess.pid) {
-		if (electronProcess.process && !electronProcess.process.killed) {
-			try {
-				electronProcess.process.kill("SIGTERM");
-			} catch {
-				// ignore
-			}
-			await new Promise((r) => setTimeout(r, 500));
-		}
-		if (electronProcess.status === "running") {
+		if (process.platform === "win32") {
+			// On Windows, child.kill("SIGTERM") terminates only the parent PID via
+			// TerminateProcess and orphans renderer/GPU children; use taskkill /T /F.
 			await killProcessTree(electronProcess.pid);
+		} else {
+			if (electronProcess.process && !electronProcess.process.killed) {
+				try {
+					electronProcess.process.kill("SIGTERM");
+				} catch {
+					// ignore
+				}
+				await new Promise((r) => setTimeout(r, 500));
+			}
+			const stillAlive =
+				electronProcess.status === "running" ||
+				(electronProcess.process != null &&
+					electronProcess.process.exitCode === null &&
+					electronProcess.process.signalCode === null);
+			if (stillAlive) {
+				await killProcessTree(electronProcess.pid);
+			}
 		}
 	}
 
@@ -960,6 +827,61 @@ export async function stopElectronApp(id: string): Promise<boolean> {
 	// idempotent even if the process was already dead / never wired.
 	electronProcesses.delete(id);
 	return true;
+}
+
+/** Stop all owned (non-attached) Electron processes on MCP server shutdown. */
+export async function stopAllManagedApps(): Promise<void> {
+	const ids = Array.from(electronProcesses.values())
+		.filter((p) => !p.attached)
+		.map((p) => p.id);
+	await Promise.allSettled(ids.map((id) => stopElectronApp(id)));
+}
+
+/** Update lastActivityAt timestamp for a managed process. */
+export function touchProcessActivity(processId: string): void {
+	const proc = electronProcesses.get(processId);
+	if (proc) proc.lastActivityAt = Date.now();
+}
+
+/**
+ * Stop any owned running Electron processes that have been idle longer than
+ * `idleTimeoutMs`. Returns the IDs of reaped processes.
+ */
+export async function reapIdleProcesses(
+	idleTimeoutMs: number,
+	now = Date.now(),
+): Promise<string[]> {
+	if (!Number.isFinite(idleTimeoutMs) || idleTimeoutMs <= 0) return [];
+	const expiredIds: string[] = [];
+	for (const proc of electronProcesses.values()) {
+		if (proc.attached || proc.status !== "running") continue;
+		const last = proc.lastActivityAt ?? proc.startTime.getTime();
+		if (now - last >= idleTimeoutMs) {
+			expiredIds.push(proc.id);
+		}
+	}
+	for (const id of expiredIds) {
+		log.info(`[${id}] Reaping idle Electron process (idle >= ${idleTimeoutMs}ms)`);
+		await stopElectronApp(id).catch(() => {});
+	}
+	return expiredIds;
+}
+
+/**
+ * Start a background idle reaper timer when `ELECTRON_MCP_IDLE_TIMEOUT_MS`
+ * (or explicit `idleTimeoutMs`) is configured > 0. Returns a stop function.
+ */
+export function startIdleReaper(idleTimeoutMs?: number): () => void {
+	const raw = idleTimeoutMs ?? Number(process.env.ELECTRON_MCP_IDLE_TIMEOUT_MS || "0");
+	if (!Number.isFinite(raw) || raw <= 0) {
+		return () => {};
+	}
+	const intervalMs = Math.max(5_000, Math.min(Math.floor(raw / 4), 60_000));
+	const timer = setInterval(() => {
+		void reapIdleProcesses(raw);
+	}, intervalMs);
+	timer.unref?.();
+	return () => clearInterval(timer);
 }
 
 const inFlightTargetUpdates = new Map<string, Promise<CDPTarget[]>>();
@@ -1548,6 +1470,17 @@ function invalidateCdpClient(
 	}
 }
 
+const MUTATING_CDP_METHODS = new Set([
+	"Runtime.evaluate",
+	"Runtime.callFunctionOn",
+	"Page.navigate",
+	"Page.reload",
+]);
+
+function isMutatingCdpMethod(method: string): boolean {
+	return method.startsWith("Input.") || MUTATING_CDP_METHODS.has(method);
+}
+
 export async function executeCDPCommand(
 	electronProcess: ElectronProcess,
 	targetId: string,
@@ -1555,6 +1488,7 @@ export async function executeCDPCommand(
 	params: Record<string, unknown> = {},
 	timeoutMs = CDP_COMMAND_TIMEOUT_MS,
 ): Promise<unknown> {
+	electronProcess.lastActivityAt = Date.now();
 	const client = await connectToCDPTarget(electronProcess, targetId);
 	try {
 		return await withTimeout(
@@ -1566,7 +1500,19 @@ export async function executeCDPCommand(
 		if (!isCdpTransportError(err)) {
 			throw err;
 		}
-		// One reconnect attempt for dropped sockets / timed-out commands only
+		const errMsg = err instanceof Error ? err.message : String(err);
+		const isTimeout = /timed out|TIMEDOUT|ETIMEDOUT/i.test(errMsg);
+		// Avoid double-executing side-effecting commands on timeout: drop the
+		// wedged client so the next call reconnects, then rethrow.
+		if (isTimeout && isMutatingCdpMethod(method)) {
+			log.warn(
+				`[${electronProcess.id}] Mutating CDP ${method} timed out; invalidating client without retry.`,
+			);
+			invalidateCdpClient(electronProcess, targetId);
+			void ensureMonitoring(electronProcess).catch(() => {});
+			throw err;
+		}
+		// One reconnect attempt for dropped sockets / non-mutating commands
 		log.warn(
 			`[${electronProcess.id}] CDP ${method} failed, reconnecting:`,
 			err,
@@ -1574,11 +1520,14 @@ export async function executeCDPCommand(
 		invalidateCdpClient(electronProcess, targetId);
 		const retry = await connectToCDPTarget(electronProcess, targetId);
 		try {
-			return await withTimeout(
+			const res = await withTimeout(
 				retry.send(method, params),
 				timeoutMs,
 				`CDP ${method} (retry)`,
 			);
+			// Restore console/network monitoring on the reconnected target.
+			void ensureMonitoring(electronProcess).catch(() => {});
+			return res;
 		} catch (retryErr) {
 			// Timed-out / dead sockets leave chrome-remote-interface wedged —
 			// drop the client so the next tool call opens a fresh session.
@@ -2292,6 +2241,13 @@ export async function getPageInfo(
 	return { targetId: target.id, ...info };
 }
 
+export function isTransientNavigationError(err: unknown): boolean {
+	const msg = err instanceof Error ? err.message : String(err);
+	return /Execution context was destroyed|Cannot find context with specified id|Inspected target navigated or closed|Target closed/i.test(
+		msg,
+	);
+}
+
 export async function navigatePage(
 	electronProcess: ElectronProcess,
 	url: string,
@@ -2307,15 +2263,23 @@ export async function navigatePage(
 	if (waitUntilLoad) {
 		const started = Date.now();
 		let loaded = false;
+		// Brief settle so navigation begins before polling document.readyState.
+		await new Promise((r) => setTimeout(r, 50));
 		while (Date.now() - started < timeoutMs) {
-			const ready = await evalValue(
-				electronProcess,
-				target.id,
-				"document.readyState",
-			);
-			if (ready === "complete" || ready === "interactive") {
-				loaded = true;
-				break;
+			try {
+				const ready = await evalValue(
+					electronProcess,
+					target.id,
+					"document.readyState",
+				);
+				if (ready === "complete") {
+					loaded = true;
+					break;
+				}
+			} catch (err) {
+				if (!isTransientNavigationError(err)) {
+					throw err;
+				}
 			}
 			await new Promise((r) => setTimeout(r, 150));
 		}
@@ -2464,35 +2428,40 @@ export async function scrollTarget(
 	}
 	let x = 200;
 	let y = 200;
+	let scrolledViaDom = false;
 	if (options.selector) {
 		const center = await elementCenter(electronProcess, target.id, options.selector);
 		x = center.x;
 		y = center.y;
-		await evalValue(
-			electronProcess,
-			target.id,
-			`(() => {
-				const el = document.querySelector(${JSON.stringify(options.selector)});
-				if (!el) return false;
-				if (typeof el.scrollBy === "function") {
+		scrolledViaDom = Boolean(
+			await evalValue(
+				electronProcess,
+				target.id,
+				`(() => {
+					const el = document.querySelector(${JSON.stringify(options.selector)});
+					if (!el || typeof el.scrollBy !== "function") return false;
+					const beforeTop = el.scrollTop;
+					const beforeLeft = el.scrollLeft;
 					el.scrollBy({ left: ${deltaX}, top: ${deltaY}, behavior: "instant" });
-				}
-				return el.scrollTop;
-			})()`,
+					return el.scrollTop !== beforeTop || el.scrollLeft !== beforeLeft;
+				})()`,
+			),
 		);
 	}
-	await executeCDPCommand(
-		electronProcess,
-		target.id,
-		"Input.dispatchMouseEvent",
-		{
-			type: "mouseWheel",
-			x,
-			y,
-			deltaX,
-			deltaY,
-		},
-	);
+	if (!scrolledViaDom) {
+		await executeCDPCommand(
+			electronProcess,
+			target.id,
+			"Input.dispatchMouseEvent",
+			{
+				type: "mouseWheel",
+				x,
+				y,
+				deltaX,
+				deltaY,
+			},
+		);
+	}
 	return {
 		targetId: target.id,
 		selector: options.selector,
@@ -2571,6 +2540,7 @@ export async function dragSelector(
 		dragOperationsMask: 1,
 	};
 	let html5 = false;
+	let cdpDragSucceeded = false;
 	try {
 		for (const type of ["dragEnter", "dragOver", "drop"] as const) {
 			await executeCDPCommand(
@@ -2580,30 +2550,34 @@ export async function dragSelector(
 				{ type, x: to.x, y: to.y, data: dragData },
 			);
 		}
+		cdpDragSucceeded = true;
+		html5 = true;
 	} catch {
-		/* Older targets have no Input.dispatchDragEvent. The DOM events below still deliver dataTransfer. */
+		/* Older targets have no Input.dispatchDragEvent. Fall back to synthetic DOM DragEvents below. */
 	}
-	html5 = Boolean(
-		await evalValue(
-			electronProcess,
-			target.id,
-			`(() => {
-				const from = document.querySelector(${JSON.stringify(fromSelector)});
-				const to = document.querySelector(${JSON.stringify(toSelector)});
-				if (!from || !to || typeof DataTransfer === "undefined" || typeof DragEvent === "undefined") return false;
-				const dt = new DataTransfer();
-				dt.setData("text/plain", ${JSON.stringify(payload)});
-				dt.effectAllowed = "copy";
-				const fire = (el, type) => el.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: dt }));
-				fire(from, "dragstart");
-				fire(to, "dragenter");
-				fire(to, "dragover");
-				fire(to, "drop");
-				fire(from, "dragend");
-				return true;
-			})()`,
-		),
-	);
+	if (!cdpDragSucceeded) {
+		html5 = Boolean(
+			await evalValue(
+				electronProcess,
+				target.id,
+				`(() => {
+					const from = document.querySelector(${JSON.stringify(fromSelector)});
+					const to = document.querySelector(${JSON.stringify(toSelector)});
+					if (!from || !to || typeof DataTransfer === "undefined" || typeof DragEvent === "undefined") return false;
+					const dt = new DataTransfer();
+					dt.setData("text/plain", ${JSON.stringify(payload)});
+					dt.effectAllowed = "copy";
+					const fire = (el, type) => el.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: dt }));
+					fire(from, "dragstart");
+					fire(to, "dragenter");
+					fire(to, "dragover");
+					fire(to, "drop");
+					fire(from, "dragend");
+					return true;
+				})()`,
+			),
+		);
+	}
 	return {
 		targetId: target.id,
 		fromSelector,
@@ -2723,8 +2697,8 @@ export async function waitForCondition(
 
 	while (Date.now() - started < timeoutMs) {
 		const matches: string[] = [];
-
-		if (options.selector) {
+		try {
+			if (options.selector) {
 			const found = await evalValue(
 				electronProcess,
 				target.id,
@@ -2741,12 +2715,12 @@ export async function waitForCondition(
 					const el = document.querySelector(${JSON.stringify(options.hidden)});
 					if (!el) return true;
 					const style = window.getComputedStyle(el);
-					const hidden =
-						style.display === none ||
-						style.visibility === hidden ||
-						style.opacity === 0 ||
+					const isHidden =
+						style.display === "none" ||
+						style.visibility === "hidden" ||
+						parseFloat(style.opacity) === 0 ||
 						el.getClientRects().length === 0;
-					return hidden;
+					return isHidden;
 				})()`,
 			);
 			if (gone) matches.push(`hidden:${options.hidden}`);
@@ -2824,12 +2798,18 @@ export async function waitForCondition(
 		if (options.urlIncludes) expectedCount++;
 		if (options.consoleIncludes) expectedCount++;
 
-		if (matches.length === expectedCount) {
-			return {
-				targetId: target.id,
-				matched: matches.join(", "),
-				elapsedMs: Date.now() - started,
-			};
+			if (matches.length === expectedCount) {
+				return {
+					targetId: target.id,
+					matched: matches.join(", "),
+					elapsedMs: Date.now() - started,
+				};
+			}
+		} catch (err) {
+			// Retry through transient navigation/context-destroyed errors until timeoutMs.
+			if (!isTransientNavigationError(err)) {
+				throw err;
+			}
 		}
 
 		await new Promise((r) => setTimeout(r, 150));
@@ -2908,7 +2888,14 @@ export async function pressKey(
 	const repeat = Math.max(1, options.repeat ?? 1);
 	const mapped = KEY_MAP[key] ?? {
 		key,
-		code: key.length === 1 ? `Key${key.toUpperCase()}` : key,
+		code:
+			key.length === 1
+				? /^[0-9]$/.test(key)
+					? `Digit${key}`
+					: /^[a-zA-Z]$/.test(key)
+						? `Key${key.toUpperCase()}`
+						: key
+				: key,
 		text: key.length === 1 ? key : undefined,
 	};
 
@@ -2918,21 +2905,22 @@ export async function pressKey(
 	if (modifiers.includes("Meta")) modifierBits |= 4;
 	if (modifiers.includes("Shift")) modifierBits |= 8;
 
+	const sendCharEvent = Boolean(mapped.text && modifiers.length === 0);
 	for (let i = 0; i < repeat; i++) {
 		await executeCDPCommand(
 			electronProcess,
 			target.id,
 			"Input.dispatchKeyEvent",
 			{
-				type: "keyDown",
+				type: sendCharEvent ? "rawKeyDown" : "keyDown",
 				modifiers: modifierBits,
 				key: mapped.key,
 				code: mapped.code,
 				windowsVirtualKeyCode: mapped.windowsVirtualKeyCode,
-				text: mapped.text,
+				...(sendCharEvent ? {} : { text: mapped.text }),
 			},
 		);
-		if (mapped.text && modifiers.length === 0) {
+		if (sendCharEvent) {
 			await executeCDPCommand(
 				electronProcess,
 				target.id,

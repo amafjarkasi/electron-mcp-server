@@ -41,8 +41,7 @@ Use `repro_bundle` to pack a complete, self-contained `.zip` bundle and Markdown
 {
   "name": "repro_bundle",
   "arguments": {
-    "title": "Crash on workspace switch with unsaved editor tabs",
-    "description": "Triggered when switching workspaces while 3 unsaved diff tabs are open.",
+    "notes": "Crash on workspace switch with unsaved editor tabs (3 unsaved diff tabs open).",
     "outputPath": "./artifacts/repro-bundle-workspace-crash.zip"
   }
 }
@@ -51,11 +50,11 @@ Use `repro_bundle` to pack a complete, self-contained `.zip` bundle and Markdown
 ### Result Artifact
 The generated `.zip` contains:
 - `screenshot.png` — Full viewport PNG capture.
-- `dom.mhtml` — Complete MHTML archive with embedded images, styles, and iframes.
+- `page.mhtml` — Complete MHTML archive with embedded images, styles, and iframes.
 - `network.har` — HTTP Archive 1.2 log of all recent network requests and responses.
-- `console.json` — All captured console errors, warnings, and uncaught exceptions.
-- `diagnostics.json` — Process health, PID, memory, Electron/Node/Chromium versions, and OS info.
-- `ISSUE_REPORT.md` — Formatted Markdown issue template ready to paste into GitHub.
+- `console-errors.json` — All captured console errors, warnings, and uncaught exceptions.
+- `manifest.json` — Process health, PID, memory, Electron/Node/Chromium versions, and OS info.
+- `repro-report.md` — Formatted Markdown issue template ready to paste into GitHub.
 
 ---
 
@@ -72,7 +71,8 @@ Run `ipc_fuzz_and_verify` to automatically probe channels with boundary payloads
   "name": "ipc_fuzz_and_verify",
   "arguments": {
     "channels": ["app:save-file", "workspace:load-config", "user:update-profile"],
-    "delayMs": 50
+    "iterations": 2,
+    "timeoutMs": 5000
   }
 }
 ```
@@ -102,8 +102,8 @@ Use `responsive_theme_matrix` to sweep through color schemes and viewport dimens
       { "width": 1280, "height": 800 },
       { "width": 1920, "height": 1080 }
     ],
-    "captureScreenshots": true,
-    "outputDir": "./artifacts/theme-matrix"
+    "checkOverflow": true,
+    "captureScreenshots": true
   }
 }
 ```
@@ -122,10 +122,9 @@ Execute `offline_resilience_check` to simulate an offline disruption during an a
 {
   "name": "offline_resilience_check",
   "arguments": {
-    "actionSelector": "button#sync-cloud-btn",
-    "disruptionType": "offline",
-    "disruptionDurationMs": 3000,
-    "recoveryTimeoutMs": 5000
+    "action": { "type": "click", "selector": "button#sync-cloud-btn" },
+    "faultType": "offline",
+    "durationMs": 3000
   }
 }
 ```
@@ -154,8 +153,8 @@ Use `fill_form` to fill forms in a single turn using accessibility labels, place
       "Enable Multi-Region": true,
       "API Key": "{{secret:ACME_API_TOKEN}}"
     },
-    "submitSelector": "button#create-org-btn",
-    "waitForNetworkIdle": true
+    "submit": "button#create-org-btn",
+    "waitIdle": true
   }
 }
 ```

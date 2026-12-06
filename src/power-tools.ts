@@ -145,6 +145,8 @@ export async function getAccessibilitySnapshot(
 	const slice = truncated ? raw.slice(0, maxNodes) : raw;
 	if (!electronProcess.axRefMap) {
 		electronProcess.axRefMap = new Map();
+	} else {
+		electronProcess.axRefMap.clear();
 	}
 	const nodes = slice.map((n, idx) => {
 		const ref = "e" + (idx + 1);
@@ -400,16 +402,18 @@ export async function stopCpuProfile(
 	}
 
 	cpuProfileSessions.delete(electronProcess.id);
-	try {
-		await cdpTimed(
-			electronProcess,
-			session.targetId,
-			"Profiler.disable",
-			{},
-			5_000,
-		);
-	} catch {
-		// ignore — target may be gone
+	if (!coverageSessions.has(electronProcess.id)) {
+		try {
+			await cdpTimed(
+				electronProcess,
+				session.targetId,
+				"Profiler.disable",
+				{},
+				5_000,
+			);
+		} catch {
+			// ignore — target may be gone
+		}
 	}
 
 	const out =
@@ -442,11 +446,19 @@ export function hasCpuProfileSession(processId: string): boolean {
  * context, so fall back to `_linkedBinding` for app / BrowserWindow.
  */
 export const LOAD_ELECTRON = `(() => {
-	const req = typeof require === 'function'
+	let req = typeof require === 'function'
 		? require
 		: (process.mainModule && typeof process.mainModule.require === 'function'
 			? process.mainModule.require.bind(process.mainModule)
 			: null);
+	if (!req && typeof process.getBuiltinModule === 'function') {
+		try {
+			const modBuiltin = process.getBuiltinModule('module');
+			if (modBuiltin && typeof modBuiltin.createRequire === 'function') {
+				req = modBuiltin.createRequire(process.cwd() + '/package.json');
+			}
+		} catch { /* fall through */ }
+	}
 	if (typeof req === 'function') {
 		try {
 			const mod = req('electron');
@@ -460,6 +472,10 @@ export const LOAD_ELECTRON = `(() => {
 	try { electron.dialog = process._linkedBinding('electron_browser_dialog'); } catch { /* */ }
 	try { electron.Menu = req ? req('electron').Menu : null; } catch { /* */ }
 	try { electron.globalShortcut = req ? req('electron').globalShortcut : null; } catch { /* */ }
+	try {
+		const ipcBinding = process._linkedBinding('electron_browser_ipc');
+		if (ipcBinding && ipcBinding.ipcMain) electron.ipcMain = ipcBinding.ipcMain;
+	} catch { /* */ }
 	try {
 		const wc = process._linkedBinding('electron_browser_web_contents');
 		electron.webContents = wc;
@@ -475,6 +491,15 @@ export async function takeHeapSnapshot(
 	filePath?: string,
 	targetId?: string,
 ): Promise<{ processId: string; targetId: string; path: string; bytes: number }> {
+	const out =
+		filePath?.trim() ||
+		path.join(
+			os.tmpdir(),
+			`electron-mcp-heap-${electronProcess.id}-${Date.now()}.heapsnapshot`,
+		);
+	const resolved = validateOutputPath(out);
+	fs.mkdirSync(path.dirname(resolved), { recursive: true });
+
 	await updateCDPTargets(electronProcess);
 	const target = pickPageTarget(electronProcess, targetId);
 	// Enable first, then bind listeners on the *same* client that will send
@@ -482,16 +507,25 @@ export async function takeHeapSnapshot(
 	await cdpTimed(electronProcess, target.id, "HeapProfiler.enable", {});
 	const client = await connectToCDPTarget(electronProcess, target.id);
 
-	const chunks: string[] = [];
+	const stream = fs.createWriteStream(resolved, { encoding: "utf8" });
+	let streamError: Error | null = null;
+	stream.on("error", (err) => {
+		streamError = err;
+	});
+
+	let bytes = 0;
+	let finished = false;
 	const onChunk = (params: unknown) => {
 		const p = params as { chunk?: string };
-		if (p.chunk) chunks.push(p.chunk);
+		if (p.chunk && !streamError) {
+			bytes += Buffer.byteLength(p.chunk);
+			stream.write(p.chunk);
+		}
 	};
 	const onProgress = (params: unknown) => {
 		const p = params as { finished?: boolean };
 		if (p.finished) finished = true;
 	};
-	let finished = false;
 
 	client.on("HeapProfiler.addHeapSnapshotChunk", onChunk);
 	client.on("HeapProfiler.reportHeapSnapshotProgress", onProgress);
@@ -533,6 +567,9 @@ export async function takeHeapSnapshot(
 		);
 	} finally {
 		detach();
+		await new Promise<void>((resolveStream) => {
+			stream.end(() => resolveStream());
+		});
 		try {
 			await withTimeout(
 				client.send("HeapProfiler.disable", {}),
@@ -544,27 +581,23 @@ export async function takeHeapSnapshot(
 		}
 	}
 
-	if (chunks.length === 0) {
+	if (streamError) {
+		try { fs.unlinkSync(resolved); } catch { /* ignore */ }
+		throw streamError;
+	}
+
+	if (bytes === 0) {
+		try { fs.unlinkSync(resolved); } catch { /* ignore */ }
 		throw new Error(
 			"Heap snapshot produced no data (target may not support HeapProfiler)",
 		);
 	}
 
-	const out =
-		filePath?.trim() ||
-		path.join(
-			os.tmpdir(),
-			`electron-mcp-heap-${electronProcess.id}-${Date.now()}.heapsnapshot`,
-		);
-	const resolved = validateOutputPath(out);
-	fs.mkdirSync(path.dirname(resolved), { recursive: true });
-	const body = chunks.join("");
-	fs.writeFileSync(resolved, body);
 	return {
 		processId: electronProcess.id,
 		targetId: target.id,
 		path: resolved,
-		bytes: Buffer.byteLength(body),
+		bytes,
 	};
 }
 
@@ -1046,14 +1079,31 @@ export async function startCoverage(
 	await updateCDPTargets(electronProcess);
 	const target = pickPageTarget(electronProcess, options.targetId);
 	const css = Boolean(options.css);
-	await cdpTimed(electronProcess, target.id, "Profiler.enable", {});
-	await cdpTimed(electronProcess, target.id, "Profiler.startPreciseCoverage", {
-		callCount: true,
-		detailed: true,
-	});
-	if (css) {
-		await cdpTimed(electronProcess, target.id, "CSS.enable", {});
-		await cdpTimed(electronProcess, target.id, "CSS.startRuleUsageTracking", {});
+	let profilerStarted = false;
+	try {
+		await cdpTimed(electronProcess, target.id, "Profiler.enable", {});
+		await cdpTimed(electronProcess, target.id, "Profiler.startPreciseCoverage", {
+			callCount: true,
+			detailed: true,
+		});
+		profilerStarted = true;
+		if (css) {
+			await cdpTimed(electronProcess, target.id, "DOM.enable", {});
+			await cdpTimed(electronProcess, target.id, "CSS.enable", {});
+			await cdpTimed(electronProcess, target.id, "CSS.startRuleUsageTracking", {});
+		}
+	} catch (err) {
+		if (profilerStarted) {
+			try {
+				await cdpTimed(electronProcess, target.id, "Profiler.stopPreciseCoverage", {}, 5_000);
+			} catch { /* ignore */ }
+			if (!cpuProfileSessions.has(electronProcess.id)) {
+				try {
+					await cdpTimed(electronProcess, target.id, "Profiler.disable", {}, 5_000);
+				} catch { /* ignore */ }
+			}
+		}
+		throw err;
 	}
 	coverageSessions.set(electronProcess.id, {
 		targetId: target.id,
@@ -1109,8 +1159,14 @@ export async function stopCoverage(
 			{},
 			5_000,
 		);
-		await cdpTimed(electronProcess, session.targetId, "Profiler.disable", {}, 5_000);
-		if (session.css) {
+	} catch { /* ignore */ }
+	if (!cpuProfileSessions.has(electronProcess.id)) {
+		try {
+			await cdpTimed(electronProcess, session.targetId, "Profiler.disable", {}, 5_000);
+		} catch { /* ignore */ }
+	}
+	if (session.css) {
+		try {
 			await cdpTimed(
 				electronProcess,
 				session.targetId,
@@ -1118,9 +1174,10 @@ export async function stopCoverage(
 				{},
 				5_000,
 			);
-		}
-	} catch {
-		/* ignore */
+		} catch { /* ignore */ }
+		try {
+			await cdpTimed(electronProcess, session.targetId, "CSS.disable", {}, 5_000);
+		} catch { /* ignore */ }
 	}
 	const durationMs = Date.now() - session.startedAt;
 	const payload = { js, css: cssResult, durationMs };
@@ -1601,14 +1658,14 @@ export async function resolveStack(
 			}
 			if (frame.url?.startsWith("file://")) {
 				try {
-					const filePath = filePathFromUrl(frame.url);
+					const filePath = validateOutputPath(filePathFromUrl(frame.url));
 					if (fs.existsSync(filePath)) {
 						const body = fs.readFileSync(filePath, "utf8");
 						sourceCache.set(key, body);
 						return body;
 					}
 				} catch {
-					/* ignore */
+					/* ignore blocked or unreadable paths */
 				}
 			}
 			return undefined;
@@ -1619,6 +1676,7 @@ export async function resolveStack(
 			const source = await loadSource(frame);
 			let snippet: string | undefined;
 			let resolved = false;
+			let sourceMap: Record<string, unknown> | undefined;
 			if (source) {
 				const lines = source.split(/\r?\n/);
 				const line = frame.lineNumber; // 0-based in CDP stacks often; accept as given
@@ -1632,27 +1690,39 @@ export async function resolveStack(
 						return `${mark} ${n}: ${text}`;
 					})
 					.join("\n");
+				sourceMap = resolveSourceMapping(
+					source,
+					frame.url,
+					frame.lineNumber,
+					frame.columnNumber ?? 0,
+					contextLines,
+				);
 				resolved = true;
 			}
 			out.push({
 				...frame,
 				resolved,
 				snippet,
+				...(sourceMap ? { sourceMap } : {}),
 			});
 		}
 		return { targetId: target.id, frames: out };
 	} finally {
-		// Don't leave Debugger attached — it interferes with pause/resume smoke.
-		try {
-			await cdpTimed(
-				electronProcess,
-				target.id,
-				"Debugger.disable",
-				{},
-				5_000,
-			);
-		} catch {
-			/* ignore */
+		// Don't leave Debugger attached unless active breakpoints exist on this target.
+		const hasActiveBreakpoints = (breakpointSessions.get(electronProcess.id) ?? [])
+			.some((bp) => bp.targetId === target.id);
+		if (!hasActiveBreakpoints) {
+			try {
+				await cdpTimed(
+					electronProcess,
+					target.id,
+					"Debugger.disable",
+					{},
+					5_000,
+				);
+			} catch {
+				/* ignore */
+			}
 		}
 	}
 }
@@ -1783,13 +1853,12 @@ export async function setVirtualClock(
 			while (!expired && Date.now() < deadline) {
 				await new Promise((r) => setTimeout(r, 25));
 			}
-			// Budget expiry leaves virtual time paused — grant a large advance so
-			// subsequent navigations / timers are not frozen for the rest of the session.
+			// Budget expiry leaves virtual time paused — switch to open-ended
+			// real-time advance (no 24h burst budget) so subsequent timers work normally.
 			try {
 				await withTimeout(
 					client.send("Emulation.setVirtualTimePolicy", {
 						policy: "advance",
-						budget: 24 * 60 * 60 * 1000,
 					}),
 					5_000,
 					"Emulation.setVirtualTimePolicy(unstick)",
@@ -2513,6 +2582,7 @@ export async function waitNetworkIdle(
 	const timeoutMs = Math.min(Math.max(options.timeoutMs ?? 8_000, idleMs), 30_000);
 	const started = Date.now();
 	let lastCount = -1;
+	let lastTail: unknown = undefined;
 	let lastChange = started;
 	const entriesFor = () =>
 		options.targetId
@@ -2523,8 +2593,10 @@ export async function waitNetworkIdle(
 
 	while (Date.now() - started < timeoutMs) {
 		const entries = entriesFor();
-		if (entries.length !== lastCount) {
+		const tail = entries.length > 0 ? entries[entries.length - 1] : undefined;
+		if (entries.length !== lastCount || tail !== lastTail) {
 			lastCount = entries.length;
+			lastTail = tail;
 			lastChange = Date.now();
 		}
 		const inFlight = countInFlight(entries);
@@ -3575,7 +3647,7 @@ export function resolveSourceMapping(
 				mapJson = JSON.parse(Buffer.from(base64, "base64").toString("utf8"));
 			} else if (frameUrl && frameUrl.startsWith("file://")) {
 				const scriptPath = filePathFromUrl(frameUrl);
-				const mapPath = path.resolve(path.dirname(scriptPath), url);
+				const mapPath = validateOutputPath(path.resolve(path.dirname(scriptPath), url));
 				if (fs.existsSync(mapPath)) {
 					mapJson = JSON.parse(fs.readFileSync(mapPath, "utf8"));
 				}
@@ -3583,7 +3655,7 @@ export function resolveSourceMapping(
 		}
 		if (!mapJson && frameUrl && frameUrl.startsWith("file://")) {
 			const scriptPath = filePathFromUrl(frameUrl);
-			const mapPath = `${scriptPath}.map`;
+			const mapPath = validateOutputPath(`${scriptPath}.map`);
 			if (fs.existsSync(mapPath)) {
 				mapJson = JSON.parse(fs.readFileSync(mapPath, "utf8"));
 			}
@@ -3630,7 +3702,7 @@ export function resolveSourceMapping(
 		if (!originalSource && frameUrl && frameUrl.startsWith("file://")) {
 			try {
 				const scriptDir = path.dirname(filePathFromUrl(frameUrl));
-				const resolvedSrc = path.resolve(scriptDir, sourceFile);
+				const resolvedSrc = validateOutputPath(path.resolve(scriptDir, sourceFile));
 				if (fs.existsSync(resolvedSrc)) {
 					originalSource = fs.readFileSync(resolvedSrc, "utf8");
 				}
@@ -3667,6 +3739,75 @@ export function resolveSourceMapping(
 // ============================================================================
 // Electron Security Audit
 // ============================================================================
+
+const FUSE_SENTINEL = Buffer.from("dL7pKGdnNz796PbbjQW5vHjj");
+
+/**
+ * Parse @electron/fuses v1 wire format from a buffer containing the sentinel:
+ *   sentinel (24B) | wireVersion (1B) | wireLength (1B) | fuse bytes ('0'=disabled, '1'=enabled)
+ */
+export function parseElectronFuses(buf: Buffer): Record<string, unknown> | undefined {
+	const idx = buf.indexOf(FUSE_SENTINEL);
+	if (idx === -1) return undefined;
+	const wireVersion = buf[idx + 24];
+	const wireLength = buf[idx + 25];
+	const base = idx + 26;
+	if (base >= buf.length) return undefined;
+	const readFuse = (offset: number): boolean | "unfused" => {
+		if (offset >= wireLength || base + offset >= buf.length) return "unfused";
+		const b = buf[base + offset];
+		if (b === 0x30) return false; // '0' = disabled
+		if (b === 0x31) return true;  // '1' = enabled
+		return "unfused";
+	};
+	return {
+		sentinelFound: true,
+		status: "fused",
+		wireVersion,
+		wireLength,
+		runAsNode: readFuse(0),
+		enableCookieEncryption: readFuse(1),
+		nodeOptions: readFuse(2),
+		nodeCliInspect: readFuse(3),
+		embeddedAsarIntegrityValidation: readFuse(4),
+		onlyLoadAppFromAsar: readFuse(5),
+	};
+}
+
+async function scanElectronFusesFromFile(exePath: string): Promise<Record<string, unknown> | undefined> {
+	const CHUNK_SIZE = 1024 * 1024; // 1 MB
+	const OVERLAP = 128; // enough for 24B sentinel + header + fuse bytes
+	const handle = await fs.promises.open(exePath, "r");
+	try {
+		const readBuf = Buffer.allocUnsafe(CHUNK_SIZE);
+		let tail = Buffer.alloc(0);
+		let position = 0;
+		while (true) {
+			const { bytesRead } = await handle.read(readBuf, 0, CHUNK_SIZE, position);
+			if (bytesRead === 0) break;
+			position += bytesRead;
+			const slice = readBuf.subarray(0, bytesRead);
+			const windowBuf = tail.length > 0 ? Buffer.concat([tail, slice]) : slice;
+			const idx = windowBuf.indexOf(FUSE_SENTINEL);
+			if (idx !== -1) {
+				// Ensure we have enough trailing bytes after sentinel; if at edge, read one more overlap.
+				let full = windowBuf;
+				if (idx + OVERLAP > windowBuf.length) {
+					const extra = Buffer.allocUnsafe(OVERLAP);
+					const { bytesRead: extraRead } = await handle.read(extra, 0, OVERLAP, position);
+					if (extraRead > 0) {
+						full = Buffer.concat([windowBuf, extra.subarray(0, extraRead)]);
+					}
+				}
+				return parseElectronFuses(full.subarray(idx));
+			}
+			tail = Buffer.from(windowBuf.subarray(Math.max(0, windowBuf.length - OVERLAP)));
+		}
+		return undefined;
+	} finally {
+		await handle.close();
+	}
+}
 
 export interface SecurityCheckFinding {
 	id: string;
@@ -3859,24 +4000,13 @@ export async function runElectronSecurityAudit(
 		recommendation: "Attach a will-navigate event listener to prevent windows from navigating to untrusted external URLs.",
 	});
 
-	// 8. Fuses check
+	// 8. Fuses check (chunked async scan to avoid blocking event loop on ~200MB binary)
 	let fuses: Record<string, unknown> = { status: "unfused-or-dev" };
 	if (data.exePath && fs.existsSync(data.exePath)) {
 		try {
-			const buf = fs.readFileSync(data.exePath);
-			const sentinel = Buffer.from("dL7pKGdnNz796PbbjQW5vHjj");
-			const idx = buf.indexOf(sentinel);
-			if (idx !== -1) {
-				fuses = {
-					sentinelFound: true,
-					status: "fused",
-					runAsNode: buf[idx + 24] === 0x32 ? false : (buf[idx + 24] === 0x31 ? true : "unfused"),
-					enableCookieEncryption: buf[idx + 25] === 0x31,
-					nodeOptions: buf[idx + 26] === 0x32 ? false : (buf[idx + 26] === 0x31 ? true : "unfused"),
-					nodeCliInspect: buf[idx + 27] === 0x32 ? false : (buf[idx + 27] === 0x31 ? true : "unfused"),
-					embeddedAsarIntegrityValidation: buf[idx + 28] === 0x31,
-					onlyLoadAppFromAsar: buf[idx + 29] === 0x31,
-				};
+			const parsed = await scanElectronFusesFromFile(data.exePath);
+			if (parsed) {
+				fuses = parsed;
 			}
 		} catch { /* ignore exe read issues */ }
 	}

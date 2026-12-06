@@ -5,8 +5,15 @@ import { ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { zodToJsonSchema } from "zod-to-json-schema";
 import { processEvents } from "./events.js";
 import { log } from "./log.js";
-import { isConsoleLiveLoggingEnabled } from "./process-manager.js";
+import {
+	getProcess,
+	isConsoleLiveLoggingEnabled,
+	redactSecretsString,
+	startIdleReaper,
+	stopAllManagedApps,
+} from "./process-manager.js";
 import { SERVER_VERSION } from "./server-info.js";
+import { listRegisteredTools } from "./tool-helpers.js";
 import { registerConnectTools } from "./tools/connect.js";
 import { registerMainTools } from "./tools/main.js";
 import { registerNetworkTools } from "./tools/network.js";
@@ -65,13 +72,15 @@ processEvents.onEvent((event) => {
 	if (event.type === "console") {
 		const isError = event.level === "error" || event.level === "assert";
 		if (isError || isConsoleLiveLoggingEnabled()) {
+			const proc = getProcess(event.processId);
+			const safeText = redactSecretsString(event.text, proc?.redactedSecrets);
 			void notifyLog(
 				isError
 					? "error"
 					: event.level === "warning" || event.level === "warn"
 						? "warning"
 						: "info",
-				`[${event.processId}/${event.targetId}] ${event.level}: ${event.text}`,
+				`[${event.processId}/${event.targetId}] ${event.level}: ${safeText}`,
 			);
 		}
 	} else if (
@@ -95,12 +104,11 @@ registerScriptTools(server);
 registerPrompts(server);
 registerResources(server);
 
-// Hook tools/list to pass through tool annotations
+// Hook tools/list to pass through tool annotations using explicit registry
 server.server.setRequestHandler(ListToolsRequestSchema, () => {
-	const registered = (server as any)._registeredTools ?? {};
 	return {
-		tools: Object.entries(registered).map(([name, tool]: [string, any]) => ({
-			name,
+		tools: listRegisteredTools(server).map((tool) => ({
+			name: tool.name,
 			description: tool.description,
 			inputSchema: tool.inputSchema
 				? zodToJsonSchema(tool.inputSchema, { strictUnions: true })
@@ -110,6 +118,30 @@ server.server.setRequestHandler(ListToolsRequestSchema, () => {
 	};
 });
 
+const stopIdleReaper = startIdleReaper();
 const transport = new StdioServerTransport();
+
+let shuttingDown = false;
+async function gracefulShutdown(reason: string, exitCode?: number): Promise<void> {
+	if (shuttingDown) return;
+	shuttingDown = true;
+	stopIdleReaper();
+	log.info(`Shutting down (${reason})...`);
+	try {
+		await stopAllManagedApps();
+	} catch (err) {
+		log.warn("Error stopping managed apps during shutdown:", err);
+	}
+	if (typeof exitCode === "number") {
+		process.exit(exitCode);
+	}
+}
+
+process.once("SIGINT", () => void gracefulShutdown("SIGINT", 0));
+process.once("SIGTERM", () => void gracefulShutdown("SIGTERM", 0));
+transport.onclose = () => {
+	void gracefulShutdown("transport closed");
+};
+
 await server.connect(transport);
 log.info("Electron Debug MCP Server running on stdio");

@@ -73,7 +73,8 @@ export function registerPageTools(server: McpServer) {
 			params: {
 			processId: z
 				.string()
-				.describe("Process id returned by start_app or attach"),
+				.optional()
+				.describe("Process id returned by start_app or attach. Omit if only one app is running."),
 			tail: z
 				.number()
 				.int()
@@ -84,20 +85,21 @@ export function registerPageTools(server: McpServer) {
 			annotations: {"readOnlyHint":true},
 		},
 		async ({ processId, tail }) => {
-			const proc = resolveProcess(processId);
-			if (!proc) {
-				return textResult(`Process not found: ${processId}`, true);
+			try {
+				const proc = resolveProcess(processId);
+				const logs = tail ? proc.logs.slice(-tail) : proc.logs;
+				let logText = logs.join("");
+				if (proc.redactedSecrets && proc.redactedSecrets.size > 0) {
+					logText = redactSecretsString(logText, proc.redactedSecrets);
+				}
+				return textResult({
+					processId: proc.id,
+					status: proc.status,
+					logs: logText,
+				});
+			} catch (err) {
+				return textResult(err instanceof Error ? err.message : String(err), true);
 			}
-			const logs = tail ? proc.logs.slice(-tail) : proc.logs;
-			let logText = logs.join("");
-			if (proc.redactedSecrets && proc.redactedSecrets.size > 0) {
-				logText = redactSecretsString(logText, proc.redactedSecrets);
-			}
-			return textResult({
-				processId,
-				status: proc.status,
-				logs: logText,
-			});
 		},
 	);
 
@@ -142,7 +144,10 @@ export function registerPageTools(server: McpServer) {
 	          (m) => m.level.toLowerCase() === targetLevel
 	        );
 	      }
-	      return textResult({ processId, count: messages.length, messages });
+	      if (proc.redactedSecrets && proc.redactedSecrets.size > 0) {
+	        messages = redactSecretsDeep(messages, proc.redactedSecrets);
+	      }
+	      return textResult({ processId: proc.id, count: messages.length, messages });
 	    } catch (err) {
 	      return textResult(
 	        err instanceof Error ? err.message : String(err),
@@ -909,17 +914,36 @@ export function registerPageTools(server: McpServer) {
 			params: {
 			processId: z.string().optional().describe("Target process ID. Omit if only one app is running."),
 			selector: z.string().optional().describe("Element to scroll into view, or the wheel target"),
+			ref: z.string().optional().describe("Accessibility element ref (e.g. 'e1') from snapshot"),
 			deltaX: z.number().optional().describe("Horizontal wheel delta. Positive scrolls right."),
 			deltaY: z.number().optional().describe("Vertical wheel delta. Positive scrolls down. Default 400 when no selector."),
 			targetId: z.string().optional(),
 		},
 			annotations: {"destructiveHint":false},
 		},
-		async ({ processId, selector, deltaX, deltaY, targetId }) => {
+		async ({ processId, selector, ref, deltaX, deltaY, targetId }) => {
 			try {
 				const proc = requireRunningProcess(processId);
+				if (ref && !selector) {
+					const pos = await resolveActionTarget(proc, { ref, targetId });
+					const dx = deltaX ?? 0;
+					const dy = deltaY ?? 0;
+					if (dx === 0 && dy === 0) {
+						const backendNodeId = await resolveBackendNodeFromRef(proc, ref, pos.targetId);
+						await executeCDPCommand(proc, pos.targetId, "DOM.scrollIntoViewIfNeeded", { backendNodeId });
+					} else {
+						await executeCDPCommand(proc, pos.targetId, "Input.dispatchMouseEvent", {
+							type: "mouseWheel",
+							x: pos.x,
+							y: pos.y,
+							deltaX: dx,
+							deltaY: dy,
+						});
+					}
+					return textResult({ processId: proc.id, targetId: pos.targetId, ref, deltaX: dx, deltaY: dy, x: pos.x, y: pos.y });
+				}
 				const result = await scrollTarget(proc, { selector, deltaX, deltaY, targetId });
-				return textResult({ processId, ...result });
+				return textResult({ processId: proc.id, ...result });
 			} catch (err) {
 				return textResult(err instanceof Error ? err.message : String(err), true);
 			}
@@ -1327,13 +1351,17 @@ export function registerPageTools(server: McpServer) {
 				.boolean()
 				.optional()
 				.describe("Include base64 PNG (default true)"),
+			markElements: z
+				.boolean()
+				.optional()
+				.describe("Overlay Set-of-Marks accessibility ref badges (e1, e2, ...) on the screenshot"),
 		},
 			annotations: {"readOnlyHint":true},
 		},
-		async ({ processId, targetId, includeScreenshot }) => {
+		async ({ processId, targetId, includeScreenshot, markElements }) => {
 			try {
 				const proc = requireRunningProcess(processId);
-				const result = await getAppVision(proc, { targetId, includeScreenshot });
+				const result = await getAppVision(proc, { targetId, includeScreenshot, markElements });
 				const shot = result.screenshot as
 					| { mimeType?: string; data?: string }
 					| undefined;
@@ -1669,11 +1697,11 @@ export function registerPageTools(server: McpServer) {
 			const diag = await diagnoseProcess(proc.id).catch(() => null);
 
 			const consoleErrors = proc.consoleMessages.filter(
-				(m) => m.level === "error" || (m as any).type === "error" || (m as any).type === "assert",
+				(m) => m.level === "error" || m.level === "assert" || m.source === "exception",
 			).slice(-10);
 
 			const networkFailures = proc.networkEntries.filter(
-				(e) => Boolean((e as any).failed || (typeof e.status === "number" && e.status >= 400)),
+				(e) => Boolean(e.event === "failed" || (typeof e.status === "number" && e.status >= 400) || e.errorText),
 			).slice(-10);
 
 			const auditIssues = (proc.auditIssues || []).slice(-10);
@@ -1696,7 +1724,7 @@ export function registerPageTools(server: McpServer) {
 				}
 			}
 
-			return {
+			const triagePayload = {
 				processId: proc.id,
 				status: proc.status,
 				page: pageInfo,
@@ -1712,6 +1740,9 @@ export function registerPageTools(server: McpServer) {
 				topExceptionResolved,
 				logsTail,
 			};
+			return proc.redactedSecrets?.size
+				? redactSecretsDeep(triagePayload, proc.redactedSecrets)
+				: triagePayload;
 		}),
 	);
 
@@ -1872,12 +1903,16 @@ export function registerPageTools(server: McpServer) {
 					.boolean()
 					.optional()
 					.describe("Whether to detect elements overflowing viewport bounds (default true)"),
+				captureScreenshots: z
+					.boolean()
+					.optional()
+					.describe("Whether to capture screenshot artifacts for each permutation (default true)"),
 				targetId: z.string().optional(),
 			},
 			annotations: { readOnlyHint: true },
 		},
-		withProcess(async (proc, { themes, viewports, checkOverflow, targetId }) => {
-			return await runResponsiveThemeMatrix(proc, { themes, viewports, checkOverflow, targetId });
+		withProcess(async (proc, { themes, viewports, checkOverflow, captureScreenshots, targetId }) => {
+			return await runResponsiveThemeMatrix(proc, { themes, viewports, checkOverflow, captureScreenshots, targetId });
 		}),
 	);
 }

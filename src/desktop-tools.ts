@@ -148,19 +148,77 @@ export async function resolveActionTarget(
 	throw new Error("Must provide either 'selector' or 'ref'");
 }
 
+const INTERACTIVE_AX_ROLES = new Set([
+	"button",
+	"link",
+	"textbox",
+	"searchbox",
+	"combobox",
+	"checkbox",
+	"radio",
+	"menuitem",
+	"menuitemcheckbox",
+	"menuitemradio",
+	"tab",
+	"switch",
+	"slider",
+	"spinbutton",
+	"option",
+	"listbox",
+]);
+
 /**
- * Injects Set-of-Marks visual badge overlays on interactive elements in the DOM.
+ * Injects Set-of-Marks visual badge overlays aligned 1:1 with axRefMap refs.
  */
 export async function injectSetOfMarks(
 	proc: ElectronProcess,
 	targetId: string,
 ): Promise<number> {
+	const snap = await getAccessibilitySnapshot(proc, { targetId });
+	const interactive = snap.nodes.filter(
+		(n): n is typeof n & { ref: string; backendDOMNodeId: number; role: string } =>
+			!n.ignored &&
+			typeof n.ref === "string" &&
+			typeof n.backendDOMNodeId === "number" &&
+			typeof n.role === "string" &&
+			INTERACTIVE_AX_ROLES.has(n.role.toLowerCase()),
+	);
+
+	const marks: Array<{ ref: string; left: number; top: number }> = [];
+	const BATCH = 16;
+	for (let i = 0; i < interactive.length; i += BATCH) {
+		const chunk = interactive.slice(i, i + BATCH);
+		const resolved = await Promise.all(
+			chunk.map(async (node) => {
+				try {
+					const box = (await executeCDPCommand(proc, targetId, "DOM.getBoxModel", {
+						backendNodeId: node.backendDOMNodeId,
+					})) as { model?: { border?: number[]; content?: number[]; width?: number; height?: number } };
+					const quad = box.model?.border ?? box.model?.content;
+					if (!quad || quad.length < 8) return null;
+					const width = box.model?.width ?? Math.abs(quad[2] - quad[0]);
+					const height = box.model?.height ?? Math.abs(quad[5] - quad[1]);
+					if (width <= 0 || height <= 0) return null;
+					const left = Math.round(Math.min(quad[0], quad[2], quad[4], quad[6]));
+					const top = Math.round(Math.min(quad[1], quad[3], quad[5], quad[7]));
+					return { ref: node.ref, left, top };
+				} catch {
+					return null;
+				}
+			}),
+		);
+		for (const item of resolved) {
+			if (item) marks.push(item);
+		}
+	}
+
 	const result = (await executeCDPCommand(
 		proc,
 		targetId,
 		"Runtime.evaluate",
 		{
 			expression: `(() => {
+				if (!document.body) return 0;
 				const existing = document.getElementById('__electron_som_container__');
 				if (existing) existing.remove();
 
@@ -168,18 +226,16 @@ export async function injectSetOfMarks(
 				container.id = '__electron_som_container__';
 				container.style.cssText = 'position:fixed;top:0;left:0;width:100vw;height:100vh;pointer-events:none;z-index:2147483647;';
 
-				const selectors = 'button, a, input, select, textarea, [role="button"], [role="link"], [role="checkbox"], [role="menuitem"], [tabindex]:not([tabindex="-1"])';
-				const elements = Array.from(document.querySelectorAll(selectors));
+				const marks = ${JSON.stringify(marks)};
 				let count = 0;
-				for (const el of elements) {
-					const r = el.getBoundingClientRect();
-					if (r.width > 0 && r.height > 0 && r.bottom > 0 && r.right > 0 && r.top < window.innerHeight && r.left < window.innerWidth) {
+				for (const m of marks) {
+					if (m.left >= 0 && m.top >= 0 && m.left < window.innerWidth && m.top < window.innerHeight) {
 						count++;
 						const badge = document.createElement('div');
-						badge.textContent = 'e' + count;
+						badge.textContent = m.ref;
 						badge.style.cssText = 'position:absolute;' +
-							'left:' + Math.max(0, Math.round(r.left)) + 'px;' +
-							'top:' + Math.max(0, Math.round(r.top)) + 'px;' +
+							'left:' + Math.max(0, m.left) + 'px;' +
+							'top:' + Math.max(0, m.top) + 'px;' +
 							'background:#dc2626;color:#ffffff;font-family:monospace;' +
 							'font-size:10px;font-weight:700;line-height:1;' +
 							'padding:2px 4px;border-radius:3px;' +
@@ -274,7 +330,16 @@ export async function mockElectronApi(
 		store.calls.set(key, []);
 
 		const returnVal = ${JSON.stringify(options.returns)};
-		const customImpl = ${options.implementation ? options.implementation : "null"};
+		const implSource = ${JSON.stringify(options.implementation ?? null)};
+		let customImpl = null;
+		if (typeof implSource === 'string' && implSource.trim()) {
+			const trimmed = implSource.trim();
+			if (/^(async\\s+)?(function\\b|\\([^)]*\\)\\s*=>|[A-Za-z_$][\\w$]*\\s*=>)/.test(trimmed)) {
+				customImpl = new Function('return (' + trimmed + ');')();
+			} else {
+				customImpl = new Function('...args', trimmed);
+			}
+		}
 
 		targetMod[methodName] = function(...args) {
 			const callEntry = {
@@ -283,10 +348,12 @@ export async function mockElectronApi(
 				}),
 				timestamp: Date.now()
 			};
-		if (!store.calls.has(key)) store.calls.set(key, []);
-			store.calls.get(key).push(callEntry);
+			if (!store.calls.has(key)) store.calls.set(key, []);
+			const logList = store.calls.get(key);
+			logList.push(callEntry);
+			if (logList.length > 500) logList.shift();
 
-		if (typeof customImpl === 'function') {
+			if (typeof customImpl === 'function') {
 				return customImpl(...args);
 			}
 			if (typeof returnVal !== 'undefined') {
@@ -532,6 +599,39 @@ export async function clickMenuItem(
 	return res.value ?? { clicked: true };
 }
 
+export function parseElectronAccelerator(
+	accelerator: string,
+	platform: NodeJS.Platform = process.platform,
+): { keyCode: string; modifiers: string[] } {
+	const parts = accelerator
+		.split("+")
+		.map((p) => p.trim())
+		.filter(Boolean);
+	if (parts.length === 0) {
+		throw new Error("accelerator must be a non-empty string");
+	}
+	const modifiers: string[] = [];
+	let keyCode = parts[parts.length - 1];
+	for (let i = 0; i < parts.length - 1; i++) {
+		const token = parts[i].toLowerCase();
+		if (token === "commandorcontrol" || token === "cmdorctrl") {
+			modifiers.push(platform === "darwin" ? "meta" : "control");
+		} else if (token === "command" || token === "cmd" || token === "super" || token === "meta") {
+			modifiers.push("meta");
+		} else if (token === "control" || token === "ctrl") {
+			modifiers.push("control");
+		} else if (token === "alt" || token === "option") {
+			modifiers.push("alt");
+		} else if (token === "shift") {
+			modifiers.push("shift");
+		}
+	}
+	if (keyCode.toLowerCase() === "space") keyCode = "Space";
+	else if (keyCode.toLowerCase() === "esc") keyCode = "Escape";
+	else if (keyCode.toLowerCase() === "return") keyCode = "Return";
+	return { keyCode, modifiers: Array.from(new Set(modifiers)) };
+}
+
 export async function triggerShortcut(
 	proc: ElectronProcess,
 	options: {
@@ -542,21 +642,48 @@ export async function triggerShortcut(
 	accelerator: string;
 	registered: boolean;
 	windowFound: boolean;
+	dispatched: boolean;
+	keyCode: string;
+	modifiers: string[];
 }> {
+	const parsed = parseElectronAccelerator(options.accelerator);
 	const expression = `(() => {
 		const electron = (${LOAD_ELECTRON})();
 		const { globalShortcut, BrowserWindow } = electron;
 		const acc = ${JSON.stringify(options.accelerator)};
+		const keyCode = ${JSON.stringify(parsed.keyCode)};
+		const modifiers = ${JSON.stringify(parsed.modifiers)};
 		const isRegistered = Boolean(globalShortcut && typeof globalShortcut.isRegistered === 'function' && globalShortcut.isRegistered(acc));
-		const win = (BrowserWindow && typeof BrowserWindow.getFocusedWindow === 'function') ? (BrowserWindow.getFocusedWindow() || BrowserWindow.getAllWindows()[0]) : null;
+		const win = (BrowserWindow && typeof BrowserWindow.getFocusedWindow === 'function')
+			? (BrowserWindow.getFocusedWindow() || BrowserWindow.getAllWindows()[0])
+			: null;
+		let dispatched = false;
+		if (win && !win.isDestroyed() && win.webContents && typeof win.webContents.sendInputEvent === 'function') {
+			win.webContents.sendInputEvent({ type: 'keyDown', keyCode, modifiers });
+			if (keyCode.length === 1 && !modifiers.includes('control') && !modifiers.includes('meta') && !modifiers.includes('alt')) {
+				win.webContents.sendInputEvent({ type: 'char', keyCode, modifiers });
+			}
+			win.webContents.sendInputEvent({ type: 'keyUp', keyCode, modifiers });
+			dispatched = true;
+		}
 		return {
 			accelerator: acc,
 			registered: isRegistered,
-			windowFound: Boolean(win)
+			windowFound: Boolean(win),
+			dispatched,
+			keyCode,
+			modifiers,
 		};
 	})()`;
 
-	const res = await evalInMainProcess<{ accelerator: string; registered: boolean; windowFound: boolean }>(
+	const res = await evalInMainProcess<{
+		accelerator: string;
+		registered: boolean;
+		windowFound: boolean;
+		dispatched: boolean;
+		keyCode: string;
+		modifiers: string[];
+	}>(
 		proc,
 		expression,
 		options.targetId,
@@ -566,6 +693,9 @@ export async function triggerShortcut(
 		accelerator: options.accelerator,
 		registered: false,
 		windowFound: false,
+		dispatched: false,
+		keyCode: parsed.keyCode,
+		modifiers: parsed.modifiers,
 	};
 }
 

@@ -12,7 +12,10 @@ import {
 	clickSelector,
 	executeCDPCommand,
 	getPageInfo,
+	pickMainTarget,
 	pickPageTarget,
+	redactSecretsDeep,
+	redactSecretsString,
 	validateOutputPath,
 	resolveSecretPlaceholders,
 	typeText,
@@ -33,6 +36,7 @@ import {
 	invokeIpcHandler,
 	networkStub,
 	selectOption,
+	setFileInput,
 	waitNetworkIdle,
 } from "./power-tools.js";
 import {
@@ -171,24 +175,36 @@ export async function createReproBundle(
 
 	// 2. Capture MHTML DOM archive
 	let mhtmlText = "";
+	let mhtmlTempPath: string | undefined;
 	try {
 		const mhtmlRes = await withTimeout(captureMhtml(proc, undefined, target.id), 5000, "captureMhtml").catch(() => null);
 		if (mhtmlRes && mhtmlRes.path && fs.existsSync(mhtmlRes.path)) {
+			mhtmlTempPath = mhtmlRes.path;
 			mhtmlText = fs.readFileSync(mhtmlRes.path, "utf8");
 		}
 	} catch {
 		mhtmlText = "<!-- MHTML capture unavailable -->";
+	} finally {
+		if (mhtmlTempPath) {
+			try { fs.unlinkSync(mhtmlTempPath); } catch { /* ignore */ }
+		}
 	}
 
 	// 3. Export HAR network archive
 	let harText = "";
+	let harTempPath: string | undefined;
 	try {
 		const harRes = await withTimeout(exportHar(proc), 5000, "exportHar").catch(() => null);
 		if (harRes && harRes.path && fs.existsSync(harRes.path)) {
+			harTempPath = harRes.path;
 			harText = fs.readFileSync(harRes.path, "utf8");
 		}
 	} catch {
 		harText = JSON.stringify({ log: { entries: [] } });
+	} finally {
+		if (harTempPath) {
+			try { fs.unlinkSync(harTempPath); } catch { /* ignore */ }
+		}
 	}
 
 	// 4. Console errors
@@ -300,22 +316,27 @@ ${
 }
 `;
 
-	// 7. Bundle files into zip
+	// 7. Bundle files into zip (redact registered secrets from all text artifacts)
+	const safeReport = redactSecretsString(reportMarkdown, proc.redactedSecrets);
+	const safeManifest = redactSecretsDeep(manifest, proc.redactedSecrets);
+	const safeErrors = redactSecretsDeep(errorMessages.slice(-20), proc.redactedSecrets);
+	const safeLogs = redactSecretsString(proc.logs.slice(-50).join("\n"), proc.redactedSecrets);
+
 	const zipFiles: ZipEntry[] = [
-		{ name: "repro-report.md", content: reportMarkdown },
-		{ name: "manifest.json", content: JSON.stringify(manifest, null, 2) },
-		{ name: "console-errors.json", content: JSON.stringify(errorMessages.slice(-20), null, 2) },
-		{ name: "stderr-tail.log", content: proc.logs.slice(-50).join("\n") },
+		{ name: "repro-report.md", content: safeReport },
+		{ name: "manifest.json", content: JSON.stringify(safeManifest, null, 2) },
+		{ name: "console-errors.json", content: JSON.stringify(safeErrors, null, 2) },
+		{ name: "stderr-tail.log", content: safeLogs },
 	];
 
 	if (screenshotBuf && screenshotBuf.length > 0) {
 		zipFiles.push({ name: "screenshot.png", content: screenshotBuf });
 	}
 	if (mhtmlText) {
-		zipFiles.push({ name: "page.mhtml", content: mhtmlText });
+		zipFiles.push({ name: "page.mhtml", content: redactSecretsString(mhtmlText, proc.redactedSecrets) });
 	}
 	if (harText) {
-		zipFiles.push({ name: "network.har", content: harText });
+		zipFiles.push({ name: "network.har", content: redactSecretsString(harText, proc.redactedSecrets) });
 	}
 
 	const zipBuffer = createZipArchive(zipFiles);
@@ -526,26 +547,91 @@ export async function fillForm(
 		let masked = false;
 		let finalValStr = String(rawVal);
 
-		if (fieldType === "select") {
-			await selectOption(proc, {
-				selector: resolvedSelector || `input[name="${fieldKey}"]`,
-				value: String(rawVal),
-				label: String(rawVal),
+		const clickPoint = async (x: number, y: number) => {
+			await executeCDPCommand(proc, target.id, "Input.dispatchMouseEvent", {
+				type: "mouseMoved",
+				x,
+				y,
+				button: "none",
+			});
+			await executeCDPCommand(proc, target.id, "Input.dispatchMouseEvent", {
+				type: "mousePressed",
+				x,
+				y,
+				button: "left",
+				clickCount: 1,
+			});
+			await executeCDPCommand(proc, target.id, "Input.dispatchMouseEvent", {
+				type: "mouseReleased",
+				x,
+				y,
+				button: "left",
+				clickCount: 1,
+			});
+		};
+
+		if (fieldType === "file") {
+			const files = Array.isArray(rawVal) ? rawVal.map(String) : [String(rawVal)];
+			const sel = resolvedSelector || `input[type="file"][name="${fieldKey.replace(/"/g, '\\"')}"]`;
+			await setFileInput(proc, {
+				selector: sel,
+				files,
 				targetId: target.id,
 			});
+			finalValStr = files.join(", ");
+		} else if (fieldType === "select") {
+			if (resolvedRef && !resolvedSelector) {
+				const backendNodeId = await resolveBackendNodeFromRef(proc, resolvedRef, target.id);
+				const resolvedNode = (await executeCDPCommand(proc, target.id, "DOM.resolveNode", {
+					backendNodeId,
+				})) as { object?: { objectId?: string } };
+				if (resolvedNode.object?.objectId) {
+					await executeCDPCommand(proc, target.id, "Runtime.callFunctionOn", {
+						objectId: resolvedNode.object.objectId,
+						functionDeclaration: `function(val) {
+							const opts = Array.from(this.options || []);
+							const hit = opts.find(o => o.value === val || o.textContent.trim() === val);
+							if (hit) this.value = hit.value;
+							else this.value = val;
+							this.dispatchEvent(new Event('input', { bubbles: true }));
+							this.dispatchEvent(new Event('change', { bubbles: true }));
+						}`,
+						arguments: [{ value: String(rawVal) }],
+					});
+				}
+			} else {
+				await selectOption(proc, {
+					selector: resolvedSelector || `select[name="${fieldKey.replace(/"/g, '\\"')}"]`,
+					value: String(rawVal),
+					label: String(rawVal),
+					targetId: target.id,
+				});
+			}
 		} else if (fieldType === "checkbox" || fieldType === "radio") {
 			const targetBool = Boolean(rawVal);
 			if (resolvedRef) {
-				await clickByAx(proc, { name: fieldKey, targetId: target.id }).catch(async () => {
-					await resolveActionTarget(proc, { ref: resolvedRef, targetId: target.id });
-					await clickSelector(proc, `body`, target.id);
-				});
+				const backendNodeId = await resolveBackendNodeFromRef(proc, resolvedRef, target.id);
+				const resolvedNode = (await executeCDPCommand(proc, target.id, "DOM.resolveNode", {
+					backendNodeId,
+				})) as { object?: { objectId?: string } };
+				if (resolvedNode.object?.objectId) {
+					await executeCDPCommand(proc, target.id, "Runtime.callFunctionOn", {
+						objectId: resolvedNode.object.objectId,
+						functionDeclaration: `function(want) {
+							if (Boolean(this.checked) !== want) this.click();
+						}`,
+						arguments: [{ value: targetBool }],
+					});
+				} else {
+					const pos = await resolveActionTarget(proc, { ref: resolvedRef, targetId: target.id });
+					await clickPoint(pos.x, pos.y);
+				}
 			} else {
-				const sel = resolvedSelector || `input[name="${fieldKey}"]`;
+				const sel = resolvedSelector || `input[name="${fieldKey.replace(/"/g, '\\"')}"]`;
 				await executeCDPCommand(proc, target.id, "Runtime.evaluate", {
 					expression: `(() => {
 						const el = document.querySelector(${JSON.stringify(sel)});
-						if (el && el.checked !== ${targetBool}) {
+						if (el && Boolean(el.checked) !== ${targetBool}) {
 							el.click();
 						}
 					})()`,
@@ -562,10 +648,24 @@ export async function fillForm(
 
 			if (resolvedRef) {
 				const backendNodeId = await resolveBackendNodeFromRef(proc, resolvedRef, target.id);
-				await executeCDPCommand(proc, target.id, "DOM.focus", { backendNodeId }).catch(() => undefined);
+				const resolvedNode = (await executeCDPCommand(proc, target.id, "DOM.resolveNode", {
+					backendNodeId,
+				})) as { object?: { objectId?: string } };
+				if (resolvedNode.object?.objectId) {
+					await executeCDPCommand(proc, target.id, "Runtime.callFunctionOn", {
+						objectId: resolvedNode.object.objectId,
+						functionDeclaration: `function() {
+							this.focus();
+							if ('value' in this) this.value = '';
+							else if (this.isContentEditable) this.textContent = '';
+						}`,
+					}).catch(() => undefined);
+				} else {
+					await executeCDPCommand(proc, target.id, "DOM.focus", { backendNodeId }).catch(() => undefined);
+				}
 				await executeCDPCommand(proc, target.id, "Input.insertText", { text: resolved });
 			} else {
-				const sel = resolvedSelector || `input[name="${fieldKey}"]`;
+				const sel = resolvedSelector || `input[name="${fieldKey.replace(/"/g, '\\"')}"]`;
 				await typeText(proc, resolved, {
 					selector: sel,
 					clear: true,
@@ -595,10 +695,11 @@ export async function fillForm(
 				{
 					expression: `(() => {
 						const sub = document.querySelector('button[type="submit"], input[type="submit"]');
-						if (sub) return sub.id ? '#' + sub.id : 'button[type="submit"]';
+						if (sub) return sub.id ? '#' + CSS.escape(sub.id) : 'button[type="submit"], input[type="submit"]';
 						const btns = Array.from(document.querySelectorAll('button'));
 						const hit = btns.find(b => /(submit|save|sign in|log in|continue|next)/i.test(b.textContent || ''));
-						return hit ? (hit.id ? '#' + hit.id : 'button') : null;
+						if (!hit) return null;
+						return hit.id ? '#' + CSS.escape(hit.id) : (hit.textContent || '').trim();
 					})()`,
 					returnByValue: true,
 				},
@@ -608,18 +709,41 @@ export async function fillForm(
 
 		try {
 			if (/^e\d+$/i.test(submitTarget)) {
-				await resolveActionTarget(proc, {
+				const pos = await resolveActionTarget(proc, {
 					ref: submitTarget,
 					targetId: target.id,
 				});
-				await clickSelector(proc, `body`, target.id);
+				await executeCDPCommand(proc, target.id, "Input.dispatchMouseEvent", {
+					type: "mouseMoved",
+					x: pos.x,
+					y: pos.y,
+					button: "none",
+				});
+				await executeCDPCommand(proc, target.id, "Input.dispatchMouseEvent", {
+					type: "mousePressed",
+					x: pos.x,
+					y: pos.y,
+					button: "left",
+					clickCount: 1,
+				});
+				await executeCDPCommand(proc, target.id, "Input.dispatchMouseEvent", {
+					type: "mouseReleased",
+					x: pos.x,
+					y: pos.y,
+					button: "left",
+					clickCount: 1,
+				});
 			} else {
 				await clickSelector(proc, submitTarget, target.id);
 			}
 			submitted = true;
 		} catch {
-			await clickByAx(proc, { name: submitTarget, role: "button", targetId: target.id }).catch(() => {});
-			submitted = true;
+			try {
+				await clickByAx(proc, { name: submitTarget, role: "button", targetId: target.id });
+				submitted = true;
+			} catch {
+				submitted = false;
+			}
 		}
 	}
 
@@ -1001,7 +1125,7 @@ export async function fuzzIpcChannels(
 	options: IpcFuzzOptions = {},
 ): Promise<IpcFuzzResult> {
 	await updateCDPTargets(proc);
-	const target = pickPageTarget(proc, options.targetId);
+	const mainTarget = pickMainTarget(proc, options.targetId);
 
 	// 1. Resolve channels to fuzz
 	let channels = options.channels || [];
@@ -1029,49 +1153,73 @@ export async function fuzzIpcChannels(
 		{ name: "deeply_nested", payload: { a: { b: { c: { d: [1, 2, "leaf"] } } } } },
 	];
 
+	const iterations = Math.max(1, Math.min(options.iterations ?? 1, 20));
+	const probeTimeoutMs = Math.max(500, Math.min(options.timeoutMs ?? 5000, 30_000));
+
 	const unhandledExceptions: IpcFuzzResult["unhandledExceptions"] = [];
 	let totalProbes = 0;
 	let crashes = 0;
+	let ipcMainUnavailable = false;
 
-	for (const channel of channels) {
-		for (const vec of vectors) {
-			totalProbes++;
-			try {
-				await invokeIpcHandler(proc, {
-					channel,
-					args: [vec.payload],
-					targetId: target.id,
-				});
-			} catch (err) {
-				const msg = err instanceof Error ? err.message : String(err);
-				if (msg.includes("crash") || msg.includes("disconnect") || msg.includes("destroyed")) {
-					unhandledExceptions.push({
-						channel,
-						vector: vec.name,
-						error: msg,
-					});
+	for (let iter = 0; iter < iterations; iter++) {
+		for (const channel of channels) {
+			for (const vec of vectors) {
+				totalProbes++;
+				try {
+					await withTimeout(
+						invokeIpcHandler(proc, {
+							channel,
+							args: [vec.payload],
+							targetId: mainTarget.id,
+						}),
+						probeTimeoutMs,
+						`ipc_fuzz(${channel}/${vec.name})`,
+					);
+				} catch (err) {
+					const msg = err instanceof Error ? err.message : String(err);
+					if (msg.includes("ipcMain is not available")) {
+						ipcMainUnavailable = true;
+						break;
+					}
+					if (
+						msg.includes("crash") ||
+						msg.includes("disconnect") ||
+						msg.includes("destroyed") ||
+						msg.includes("timed out")
+					) {
+						unhandledExceptions.push({
+							channel,
+							vector: vec.name,
+							error: msg,
+						});
+					}
+				}
+
+				// Check process health post-probe
+				try {
+					const health = await getProcessHealth(proc, mainTarget.id);
+					if (health.status === "crashed") {
+						crashes++;
+						unhandledExceptions.push({
+							channel,
+							vector: vec.name,
+							error: "Main process crashed or terminated during IPC payload handling",
+						});
+						break;
+					}
+				} catch {
+					// skip
 				}
 			}
-
-			// Check process health post-probe
-			try {
-				const health = await getProcessHealth(proc, target.id);
-				if (health.status === "crashed") {
-					crashes++;
-					unhandledExceptions.push({
-						channel,
-						vector: vec.name,
-						error: "Main process crashed or terminated during IPC payload handling",
-					});
-					break;
-				}
-			} catch {
-				// skip
-			}
+			if (crashes > 0 || ipcMainUnavailable) break;
 		}
+		if (crashes > 0 || ipcMainUnavailable) break;
 	}
 
 	const recommendations: string[] = [];
+	if (ipcMainUnavailable) {
+		recommendations.push("ipcMain is unavailable in this Electron browser_init inspect context; expose ipcMain or run against an app with Node module access to fuzz ipcMain.handle channels.");
+	}
 	if (crashes > 0) {
 		recommendations.push("Critical: IPC handler crashed the process. Add try/catch and input schema validation with Zod in main process.");
 	}

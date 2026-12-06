@@ -1,5 +1,6 @@
 import { createRequire } from "node:module";
 import { existsSync } from "node:fs";
+import { getElectronExecutablePath } from "./process-manager.js";
 
 const require = createRequire(import.meta.url);
 
@@ -24,18 +25,11 @@ export function resolveElectronBinary(): {
 		};
 	}
 	try {
-		const fromPackage = require("electron") as string;
-		if (fromPackage && existsSync(fromPackage)) {
-			return {
-				resolved: true,
-				path: fromPackage,
-				via: "require(electron)",
-			};
-		}
+		const exePath = getElectronExecutablePath();
 		return {
-			resolved: false,
-			path: fromPackage || undefined,
-			via: "require(electron)",
+			resolved: existsSync(exePath),
+			path: exePath,
+			via: "getElectronExecutablePath",
 		};
 	} catch (err) {
 		return {
