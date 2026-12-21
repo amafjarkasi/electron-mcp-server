@@ -2,7 +2,7 @@
   "mcpServers": {
     "electron-debug": {
       "command": "npx",
-      "args": ["-y", "electron-debug-mcp"],
+      "args": ["-y", "electron-debug-mcp@1.15.3"],
       "env": {
         "ELECTRON_MCP_NO_SANDBOX": "1"
       }
